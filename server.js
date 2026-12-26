@@ -1,0 +1,1207 @@
+const express = require('express');
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { Server } = require('socket.io');
+const selfsigned = require('selfsigned');
+
+const app = express();
+const io = new Server({
+    maxHttpBufferSize: 20 * 1024 * 1024, // 20 MB for ephemeral E2EE media relay in AETHER Secure
+});
+
+const MEDIA_DIR = path.join(__dirname, 'uploads');
+const MEDIA_ID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_MEDIA_BYTES = 16 * 1024 * 1024; // ~15 MB plaintext + AES-GCM overhead
+if (!fs.existsSync(MEDIA_DIR)) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+}
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+// ==========================================
+// UPGRADED RAM ARCHITECTURE
+// ==========================================
+const activeUsers = {}; // socket.id -> user data
+const usersById = {}; // NEW: userId -> socket.id (O(1) lookups)
+const activePrivateChats = {};
+const activeGroups = {}; // NEW: For ephemeral group rooms
+
+// ==========================================
+// AETHER OPEN ARCHITECTURE
+// ==========================================
+const bcrypt = require('bcrypt');
+const db = require('./database');
+const activeOpenUsers = {}; // socket.id -> { username, nickname, mediaToken }
+const activeOpenTokens = {}; // mediaToken -> { socketId, username }
+const activeOpenCalls = {}; // callId -> { callId, callerUsername, callerSocketId, calleeUsername, calleeSocketId, state, startedAt }
+
+function deleteMediaFilesBetween(userA, userB) {
+    const rows = db.prepare(
+        'SELECT id FROM media_files WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)'
+    ).all(userA, userB, userB, userA);
+
+    for (const row of rows) {
+        if (!MEDIA_ID_REGEX.test(row.id)) continue;
+        const filePath = path.join(MEDIA_DIR, `${row.id}.bin`);
+        try {
+            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        } catch (err) {
+            console.error('Failed deleting encrypted media blob:', err);
+        }
+    }
+
+    const info = db.prepare(
+        'DELETE FROM media_files WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)'
+    ).run(userA, userB, userB, userA);
+    return info.changes;
+}
+
+function getOpenUserSockets(username) {
+    const sockets = [];
+    for (const [sid, user] of Object.entries(activeOpenUsers)) {
+        if (user.username === username) sockets.push(sid);
+    }
+    return sockets;
+}
+
+function isContactAccepted(userA, userB) {
+    const row = db.prepare(
+        "SELECT 1 FROM contacts WHERE ((user1 = ? AND user2 = ?) OR (user1 = ? AND user2 = ?)) AND status = 'ACCEPTED'"
+    ).get(userA, userB, userB, userA);
+    return !!row;
+}
+
+function findActiveCallForUser(username) {
+    return Object.values(activeOpenCalls).find(
+        c => c.callerUsername === username || c.calleeUsername === username
+    );
+}
+
+function getChatSettings(userUsername, partnerUsername) {
+    const row = db.prepare(
+        'SELECT is_muted, is_blocked, is_pinned, alias FROM chat_settings WHERE user_username = ? AND partner_username = ?'
+    ).get(userUsername, partnerUsername);
+    return {
+        isMuted: !!(row && row.is_muted),
+        isBlocked: !!(row && row.is_blocked),
+        isPinned: !!(row && row.is_pinned),
+        alias: row && row.alias ? row.alias : '',
+    };
+}
+
+function upsertChatSettings(userUsername, partnerUsername, patch = {}) {
+    const current = getChatSettings(userUsername, partnerUsername);
+    const next = {
+        isMuted: typeof patch.isMuted === 'boolean' ? patch.isMuted : current.isMuted,
+        isBlocked: typeof patch.isBlocked === 'boolean' ? patch.isBlocked : current.isBlocked,
+        isPinned: typeof patch.isPinned === 'boolean' ? patch.isPinned : current.isPinned,
+        alias: typeof patch.alias === 'string' ? patch.alias.trim().slice(0, 40) : current.alias,
+    };
+    db.prepare(`
+        INSERT INTO chat_settings (user_username, partner_username, is_muted, is_blocked, is_pinned, alias, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_username, partner_username) DO UPDATE SET
+            is_muted = excluded.is_muted,
+            is_blocked = excluded.is_blocked,
+            is_pinned = excluded.is_pinned,
+            alias = excluded.alias,
+            updated_at = CURRENT_TIMESTAMP
+    `).run(
+        userUsername,
+        partnerUsername,
+        next.isMuted ? 1 : 0,
+        next.isBlocked ? 1 : 0,
+        next.isPinned ? 1 : 0,
+        next.alias
+    );
+    return next;
+}
+
+function isBlockedBetween(userA, userB) {
+    const blockedByA = getChatSettings(userA, userB).isBlocked;
+    const blockedByB = getChatSettings(userB, userA).isBlocked;
+    return { blockedByA, blockedByB, any: blockedByA || blockedByB };
+}
+
+function emitPresenceUpdate(username, isOnline) {
+    for (const [sid, user] of Object.entries(activeOpenUsers)) {
+        if (user.username === username) continue;
+        // Hide online status from users we blocked
+        if (isOnline && getChatSettings(username, user.username).isBlocked) continue;
+        io.to(sid).emit('open_presence_update', { username, isOnline });
+    }
+}
+
+function endActiveCallsBetween(userA, userB, saveLog = false) {
+    for (const [callId, call] of Object.entries(activeOpenCalls)) {
+        const matchesPair =
+            (call.callerUsername === userA && call.calleeUsername === userB) ||
+            (call.callerUsername === userB && call.calleeUsername === userA);
+        if (!matchesPair) continue;
+
+        const wasConnected = call.state === 'connected' && call.startedAt;
+        const durationSec = wasConnected ? Math.max(1, Math.round((Date.now() - call.startedAt) / 1000)) : 0;
+        delete activeOpenCalls[callId];
+
+        const notifySids = new Set([
+            ...getOpenUserSockets(userA),
+            ...getOpenUserSockets(userB),
+        ]);
+        for (const sid of notifySids) {
+            io.to(sid).emit('open_call_ended', { callId, byUsername: userA });
+            io.to(sid).emit('open_call_handled', { callId });
+        }
+
+        if (saveLog) {
+            const logText = wasConnected
+                ? `📞 Voice call • ${formatCallDuration(durationSec)}`
+                : '📞 Cancelled voice call';
+            saveAndEmitCallLog(call.callerUsername, call.calleeUsername, logText);
+        }
+    }
+}
+
+function scrubDebugLogForPair(userA, userB) {
+    const logPath = path.join(__dirname, 'server_debug.log');
+    if (!fs.existsSync(logPath)) return;
+    try {
+        const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
+        const cleaned = lines.filter((line) => {
+            if (!line) return false;
+            // Remove lines referencing both usernames (or legacy event payloads involving the pair)
+            const hasA = line.includes(`"${userA}"`);
+            const hasB = line.includes(`"${userB}"`);
+            return !(hasA && hasB);
+        });
+        fs.writeFileSync(logPath, cleaned.length ? cleaned.join('\n') + '\n' : '');
+    } catch (err) {
+        console.error('Failed to scrub server_debug.log:', err);
+    }
+}
+
+function formatCallDuration(seconds) {
+    const mins = Math.floor(seconds / 60).toString().padStart(2, '0');
+    const secs = (seconds % 60).toString().padStart(2, '0');
+    return `${mins}:${secs}`;
+}
+
+function saveAndEmitCallLog(senderUsername, receiverUsername, content) {
+    try {
+        const stmt = db.prepare('INSERT INTO messages (sender_id, receiver_id, content) VALUES (?, ?, ?)');
+        const info = stmt.run(senderUsername, receiverUsername, content);
+        const newMessage = db.prepare('SELECT * FROM messages WHERE id = ?').get(info.lastInsertRowid);
+        for (const sid of getOpenUserSockets(senderUsername)) {
+            io.to(sid).emit('open_receive_message', newMessage);
+        }
+        for (const sid of getOpenUserSockets(receiverUsername)) {
+            io.to(sid).emit('open_receive_message', newMessage);
+        }
+    } catch (err) {
+        console.error('Failed to save call log:', err);
+    }
+}
+
+io.on('connection', (socket) => {
+    console.log(`[+] New anonymous connection: ${socket.id}`);
+    const logFile = path.join(__dirname, 'server_debug.log');
+    fs.appendFileSync(logFile, `[+] New connection: ${socket.id}\n`);
+
+    socket.onAny((eventName) => {
+        const skipEvents = new Set([
+            'open_call_ice',
+            'open_call_offer',
+            'open_call_answer',
+            'open_send_message',
+            'open_login',
+            'open_register',
+            'open_set_e2ee_keys',
+            'secure_pubkey_exchange',
+            'send_message',
+            'login',
+        ]);
+        if (skipEvents.has(eventName)) return;
+        fs.appendFileSync(logFile, `[DEBUG] ${socket.id} Event: ${eventName}\n`);
+    });
+    // --- 1. HANDLE LOGIN / REGISTRATION ---
+    socket.on('login', (data) => {
+        const { userId, loginPassword, connectionPasscode } = data;
+        
+        if (usersById[userId]) {
+            return socket.emit('request_failed', { message: 'Identity already active in RAM. Choose another ID.' });
+        }
+
+        activeUsers[socket.id] = {
+            userId, loginPassword, connectionPasscode, currentRoom: null,
+            trustedList: []
+        };
+        usersById[userId] = socket.id;
+        
+        socket.emit('login_success', { message: 'RAM session active.', userId });
+    });
+
+    // --- 2. THE TRUST FEATURE (Pre-approve users) ---
+    socket.on('trust_user', (data) => {
+        if (activeUsers[socket.id]) {
+            activeUsers[socket.id].trustedList.push(data.partnerId);
+            console.log(`[TRUST] ${activeUsers[socket.id].userId} now trusts ${data.partnerId}`);
+        }
+    });
+
+    // --- 3. HANDLE CHAT REQUEST (Upgraded with Trust) ---
+    socket.on('request_chat', (data) => {
+        const { targetId, targetPasscode } = data;
+        const senderId = activeUsers[socket.id]?.userId;
+        if (!senderId) return;
+
+        const targetSocketId = usersById[targetId];
+        if (!targetSocketId) return socket.emit('request_failed', { message: 'User offline or missing from RAM.' });
+        
+        const targetData = activeUsers[targetSocketId];
+        if (targetData.connectionPasscode !== targetPasscode) return socket.emit('request_failed', { message: 'Invalid Passcode.' });
+
+        // NEW: Check if the receiver has Trusted the sender
+        if (targetData.trustedList.includes(senderId)) {
+            // Auto-Approve! Bypass the manual popup.
+            const roomId = `room_${Date.now()}`;
+            socket.join(roomId);
+            io.sockets.sockets.get(targetSocketId)?.join(roomId);
+            
+            activePrivateChats[roomId] = { user1: socket.id, user2: targetSocketId };
+            activeUsers[socket.id].currentRoom = roomId;
+            activeUsers[targetSocketId].currentRoom = roomId;
+            
+            io.to(roomId).emit('chat_started', { roomId, partnerId_for_sender: targetId, partnerId_for_receiver: senderId });
+        } else {
+            // Standard Manual Approval
+            io.to(targetSocketId).emit('incoming_chat_request', { senderId, senderSocketId: socket.id });
+        }
+    });
+
+    // --- 4. GROUP CHAT FEATURES ---
+    socket.on('create_group', (data) => {
+        const { groupId, groupPasscode } = data;
+        if (activeGroups[groupId]) return socket.emit('request_failed', { message: 'Group ID already exists in RAM.' });
+        
+        // Create group and add creator
+        activeGroups[groupId] = { passcode: groupPasscode, members: new Set([socket.id]) };
+        socket.join(groupId);
+        activeUsers[socket.id].currentRoom = groupId;
+        
+        socket.emit('group_started', { groupId });
+    });
+
+    socket.on('join_group', (data) => {
+        const { groupId, groupPasscode } = data;
+        const group = activeGroups[groupId];
+        
+        if (!group || group.passcode !== groupPasscode) {
+            return socket.emit('request_failed', { message: 'Invalid Group ID or Passcode.' });
+        }
+        
+        group.members.add(socket.id);
+        socket.join(groupId);
+        activeUsers[socket.id].currentRoom = groupId;
+        
+        socket.emit('group_started', { groupId });
+        // Security feature: Alert everyone when someone joins
+        io.to(groupId).emit('receive_message', { senderId: 'SYSTEM', message: `A user joined. Active members: ${group.members.size}`, roomId: groupId });
+    });
+
+    // ... (Keep the rest of your existing server.js routing and disconnect logic here)
+
+    // --- 3. HANDLE ACCEPT/REJECT ---
+    socket.on('accept_chat', (data) => {
+        const { senderSocketId } = data;
+        const receiverId = activeUsers[socket.id]?.userId;
+        const senderId = activeUsers[senderSocketId]?.userId;
+
+        if (!receiverId || !senderId) return;
+
+        // Generate an ephemeral Room ID
+        const roomId = `room_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
+        // Join both users to the isolated room
+        socket.join(roomId);
+        const senderSocket = io.sockets.sockets.get(senderSocketId);
+        if (senderSocket) senderSocket.join(roomId);
+
+        // Save room to RAM
+        activePrivateChats[roomId] = { user1: socket.id, user2: senderSocketId };
+        activeUsers[socket.id].currentRoom = roomId;
+        if (activeUsers[senderSocketId]) activeUsers[senderSocketId].currentRoom = roomId;
+
+        // Start the chat for both users
+        io.to(roomId).emit('chat_started', { roomId, partnerId_for_sender: receiverId, partnerId_for_receiver: senderId });
+    });
+
+    socket.on('reject_chat', (data) => {
+        io.to(data.senderSocketId).emit('request_failed', { message: 'Connection Rejected.' });
+    });
+
+    // --- 4. MESSAGE ROUTING ---
+    socket.on('secure_pubkey_exchange', (data) => {
+        const { roomId, publicKey } = data || {};
+        const senderId = activeUsers[socket.id]?.userId;
+        if (senderId && publicKey && activePrivateChats[roomId]) {
+            socket.to(roomId).emit('secure_pubkey_exchange', { roomId, fromId: senderId, publicKey });
+        }
+    });
+
+    socket.on('send_message', (data) => {
+        const { roomId, message } = data;
+        const senderId = activeUsers[socket.id]?.userId;
+        if (senderId && (activePrivateChats[roomId] || activeGroups[roomId])) {
+            socket.to(roomId).emit('receive_message', { senderId, message, roomId });
+        }
+    });
+
+    // ==========================================
+    // AETHER OPEN EVENTS
+    // ==========================================
+    socket.on('open_register', async (data) => {
+        const { username, nickname, password, e2eeKeys } = data;
+        if (!username || !password) return socket.emit('open_error', { message: 'Username and password required' });
+        try {
+            const hash = await bcrypt.hash(password, 10);
+            const stmt = db.prepare(`
+                INSERT INTO users (
+                    username, nickname, password_hash,
+                    e2ee_public_key, e2ee_encrypted_private_key, e2ee_key_salt, e2ee_key_iv
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            `);
+            stmt.run(
+                username,
+                nickname,
+                hash,
+                e2eeKeys?.publicKey || null,
+                e2eeKeys?.encryptedPrivateKey || null,
+                e2eeKeys?.salt || null,
+                e2eeKeys?.iv || null
+            );
+            socket.emit('open_register_success', { message: 'Registration successful with E2EE keys. You can now login.' });
+        } catch (err) {
+            if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+                socket.emit('open_error', { message: 'Username already exists' });
+            } else {
+                socket.emit('open_error', { message: 'Database error' });
+            }
+        }
+    });
+
+    socket.on('open_login', async (data) => {
+        const { username, password } = data;
+        try {
+            const stmt = db.prepare('SELECT * FROM users WHERE username = ?');
+            const user = stmt.get(username);
+            if (!user) return socket.emit('open_error', { message: 'Invalid credentials' });
+            
+            const match = await bcrypt.compare(password, user.password_hash);
+            if (!match) return socket.emit('open_error', { message: 'Invalid credentials' });
+            
+            // Revoke previous token for this socket if re-logging in
+            if (activeOpenUsers[socket.id]?.mediaToken) {
+                delete activeOpenTokens[activeOpenUsers[socket.id].mediaToken];
+            }
+            const mediaToken = crypto.randomBytes(32).toString('hex');
+            activeOpenUsers[socket.id] = { username: user.username, nickname: user.nickname, mediaToken };
+            activeOpenTokens[mediaToken] = { socketId: socket.id, username: user.username };
+
+            const hasE2eeKeys = !!(
+                user.e2ee_public_key &&
+                user.e2ee_encrypted_private_key &&
+                user.e2ee_key_salt &&
+                user.e2ee_key_iv
+            );
+            socket.emit('open_login_success', {
+                username: user.username,
+                nickname: user.nickname,
+                mediaToken,
+                e2eeKeys: hasE2eeKeys
+                    ? {
+                        publicKey: user.e2ee_public_key,
+                        encryptedPrivateKey: user.e2ee_encrypted_private_key,
+                        salt: user.e2ee_key_salt,
+                        iv: user.e2ee_key_iv,
+                    }
+                    : null,
+            });
+            emitPresenceUpdate(user.username, true);
+        } catch (err) {
+            socket.emit('open_error', { message: 'Database error' });
+        }
+    });
+
+    // One-time E2EE key initialization for legacy accounts created before E2EE existed
+    socket.on('open_set_e2ee_keys', (data) => {
+        const openUser = activeOpenUsers[socket.id];
+        const { publicKey, encryptedPrivateKey, salt, iv } = data || {};
+        if (!openUser || !publicKey || !encryptedPrivateKey || !salt || !iv) return;
+
+        const existing = db.prepare('SELECT e2ee_public_key FROM users WHERE username = ?').get(openUser.username);
+        if (existing && existing.e2ee_public_key) {
+            return socket.emit('open_e2ee_keys_set', { publicKey: existing.e2ee_public_key, alreadySet: true });
+        }
+
+        db.prepare(`
+            UPDATE users
+            SET e2ee_public_key = ?, e2ee_encrypted_private_key = ?, e2ee_key_salt = ?, e2ee_key_iv = ?
+            WHERE username = ?
+        `).run(publicKey, encryptedPrivateKey, salt, iv, openUser.username);
+
+        // Notify any online partners currently viewing this user's chat
+        for (const [sid, user] of Object.entries(activeOpenUsers)) {
+            if (user.username !== openUser.username) {
+                io.to(sid).emit('open_partner_pubkey_updated', {
+                    partnerUsername: openUser.username,
+                    publicKey,
+                });
+            }
+        }
+
+        socket.emit('open_e2ee_keys_set', { publicKey, alreadySet: false });
+    });
+
+    socket.on('open_get_contacts', () => {
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+        const stmt = db.prepare('SELECT * FROM contacts WHERE user1 = ? OR user2 = ?');
+        const contacts = stmt.all(openUser.username, openUser.username);
+        
+        // Enhance with nicknames and per-chat settings
+        const enhancedContacts = contacts.map(c => {
+            const partnerName = c.user1 === openUser.username ? c.user2 : c.user1;
+            const pStmt = db.prepare('SELECT nickname FROM users WHERE username = ?').get(partnerName);
+            const settings = getChatSettings(openUser.username, partnerName);
+            const blockedByPartner = getChatSettings(partnerName, openUser.username).isBlocked;
+            return {
+                ...c,
+                partnerName,
+                partnerNickname: pStmt ? pStmt.nickname : '',
+                isMuted: settings.isMuted,
+                isBlocked: settings.isBlocked,
+                isPinned: settings.isPinned,
+                alias: settings.alias,
+                blockedByPartner,
+            };
+        });
+
+        // Sort pinned contacts to the top
+        enhancedContacts.sort((a, b) => {
+            if (a.status === 'ACCEPTED' && b.status === 'ACCEPTED') {
+                if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+            }
+            return 0;
+        });
+
+        socket.emit('open_contacts_list', enhancedContacts);
+    });
+
+    socket.on('open_request_chat', (data) => {
+        const { targetUsername } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+        if (targetUsername === openUser.username) return socket.emit('open_error', { message: 'Cannot add yourself' });
+
+        const userStmt = db.prepare('SELECT * FROM users WHERE username = ?');
+        const target = userStmt.get(targetUsername);
+        if (!target) return socket.emit('open_error', { message: 'User not found' });
+
+        const existingStmt = db.prepare('SELECT * FROM contacts WHERE (user1 = ? AND user2 = ?) OR (user1 = ? AND user2 = ?)');
+        const existing = existingStmt.get(openUser.username, targetUsername, targetUsername, openUser.username);
+        if (existing) return socket.emit('open_error', { message: 'Contact already exists or is pending' });
+
+        const stmt = db.prepare('INSERT INTO contacts (user1, user2, status) VALUES (?, ?, ?)');
+        stmt.run(openUser.username, targetUsername, 'PENDING');
+        
+        socket.emit('open_request_sent', { targetUsername });
+        
+        for (const [sid, user] of Object.entries(activeOpenUsers)) {
+            if (user.username === targetUsername) {
+                io.to(sid).emit('open_incoming_request', { sender: openUser.username });
+            }
+        }
+    });
+
+    socket.on('open_accept_chat', (data) => {
+        const { senderUsername } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const stmt = db.prepare("UPDATE contacts SET status = 'ACCEPTED' WHERE user1 = ? AND user2 = ?");
+        const info = stmt.run(senderUsername, openUser.username);
+        if (info.changes > 0) {
+            socket.emit('open_accept_success', { senderUsername });
+            for (const [sid, user] of Object.entries(activeOpenUsers)) {
+                if (user.username === senderUsername) {
+                    io.to(sid).emit('open_request_accepted', { receiver: openUser.username });
+                }
+            }
+        }
+    });
+
+    socket.on('open_reject_chat', (data) => {
+        const { senderUsername } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const stmt = db.prepare("DELETE FROM contacts WHERE user1 = ? AND user2 = ? AND status = 'PENDING'");
+        stmt.run(senderUsername, openUser.username);
+        socket.emit('open_reject_success', { senderUsername });
+        for (const [sid, user] of Object.entries(activeOpenUsers)) {
+            if (user.username === senderUsername) {
+                io.to(sid).emit('open_request_rejected', { receiver: openUser.username });
+            }
+        }
+    });
+
+    socket.on('open_cancel_request', (data) => {
+        const { targetUsername } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const stmt = db.prepare("DELETE FROM contacts WHERE user1 = ? AND user2 = ? AND status = 'PENDING'");
+        stmt.run(openUser.username, targetUsername);
+        socket.emit('open_cancel_success', { targetUsername });
+        for (const [sid, user] of Object.entries(activeOpenUsers)) {
+            if (user.username === targetUsername) {
+                io.to(sid).emit('open_request_cancelled', { sender: openUser.username });
+            }
+        }
+    });
+
+    socket.on('open_get_history', (data) => {
+        const { partnerUsername } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const stmt = db.prepare('SELECT * FROM messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?) ORDER BY timestamp ASC');
+        const messages = stmt.all(openUser.username, partnerUsername, partnerUsername, openUser.username);
+
+        const partner = db.prepare('SELECT username, nickname, e2ee_public_key FROM users WHERE username = ?').get(partnerUsername);
+        const settings = getChatSettings(openUser.username, partnerUsername);
+        const blockedByPartner = getChatSettings(partnerUsername, openUser.username).isBlocked;
+
+        let isOnline = false;
+        if (!blockedByPartner) {
+            for (const user of Object.values(activeOpenUsers)) {
+                if (user.username === partnerUsername) {
+                    isOnline = true;
+                    break;
+                }
+            }
+        }
+
+        socket.emit('open_history', { 
+            partnerUsername, 
+            partnerNickname: partner ? partner.nickname : '',
+            partnerPublicKey: partner ? (partner.e2ee_public_key || null) : null,
+            isOnline,
+            messages,
+            settings,
+            blockedByPartner,
+        });
+    });
+
+    socket.on('open_send_message', (data) => {
+        const { receiverUsername, message } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const blockState = isBlockedBetween(openUser.username, receiverUsername);
+        if (blockState.blockedByA) {
+            return socket.emit('open_chat_error', {
+                partnerUsername: receiverUsername,
+                message: 'You blocked this user. Unblock them in Chat Settings to send messages.',
+            });
+        }
+        if (blockState.blockedByB) {
+            return socket.emit('open_chat_error', {
+                partnerUsername: receiverUsername,
+                message: 'Message could not be delivered.',
+            });
+        }
+
+        const stmt = db.prepare('INSERT INTO messages (sender_id, receiver_id, content) VALUES (?, ?, ?)');
+        const info = stmt.run(openUser.username, receiverUsername, message);
+        const newMessage = db.prepare('SELECT * FROM messages WHERE id = ?').get(info.lastInsertRowid);
+
+        socket.emit('open_receive_message', newMessage); // Echo back to sender
+
+        const receiverMuted = getChatSettings(receiverUsername, openUser.username).isMuted;
+        for (const [sid, user] of Object.entries(activeOpenUsers)) {
+            if (user.username === receiverUsername) {
+                io.to(sid).emit('open_receive_message', { ...newMessage, isMuted: receiverMuted });
+            }
+        }
+    });
+
+    // ==========================================
+    // AETHER OPEN CHAT SETTINGS & DATA WIPE
+    // ==========================================
+    socket.on('open_update_chat_settings', (data) => {
+        const { partnerUsername, isMuted, isBlocked, isPinned, alias } = data || {};
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser || !partnerUsername || partnerUsername === openUser.username) return;
+
+        const prevSettings = getChatSettings(openUser.username, partnerUsername);
+        const nextSettings = upsertChatSettings(openUser.username, partnerUsername, {
+            isMuted,
+            isBlocked,
+            isPinned,
+            alias,
+        });
+
+        // Notify all of the acting user's tabs
+        for (const sid of getOpenUserSockets(openUser.username)) {
+            io.to(sid).emit('open_chat_settings_updated', {
+                partnerUsername,
+                settings: nextSettings,
+            });
+        }
+
+        // If block state toggled, enforce immediately on calls, presence, and partner UI
+        if (prevSettings.isBlocked !== nextSettings.isBlocked) {
+            if (nextSettings.isBlocked) {
+                endActiveCallsBetween(openUser.username, partnerUsername, true);
+            }
+            const actorOnline = !nextSettings.isBlocked && getOpenUserSockets(openUser.username).length > 0;
+            for (const sid of getOpenUserSockets(partnerUsername)) {
+                io.to(sid).emit('open_partner_block_status', {
+                    partnerUsername: openUser.username,
+                    blockedByPartner: nextSettings.isBlocked,
+                });
+                io.to(sid).emit('open_presence_update', {
+                    username: openUser.username,
+                    isOnline: actorOnline,
+                });
+            }
+        }
+    });
+
+    socket.on('open_clear_chat', (data) => {
+        const { partnerUsername } = data || {};
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser || !partnerUsername || partnerUsername === openUser.username) return;
+
+        db.prepare(
+            'DELETE FROM messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)'
+        ).run(openUser.username, partnerUsername, partnerUsername, openUser.username);
+        deleteMediaFilesBetween(openUser.username, partnerUsername);
+
+        try {
+            db.pragma('wal_checkpoint(TRUNCATE)');
+        } catch (err) {
+            console.error('WAL checkpoint error after clear:', err);
+        }
+
+        for (const sid of getOpenUserSockets(openUser.username)) {
+            io.to(sid).emit('open_chat_cleared', { partnerUsername, clearedBy: openUser.username });
+        }
+        for (const sid of getOpenUserSockets(partnerUsername)) {
+            io.to(sid).emit('open_chat_cleared', { partnerUsername: openUser.username, clearedBy: openUser.username });
+        }
+    });
+
+    socket.on('open_wipe_chat_data', (data) => {
+        const { partnerUsername } = data || {};
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser || !partnerUsername || partnerUsername === openUser.username) return;
+
+        // 1. Cut any live voice calls between the pair without leaving a call log
+        endActiveCallsBetween(openUser.username, partnerUsername, false);
+
+        // 2. Atomically erase all messages, contact relationship, and chat settings in both directions
+        const wipeTx = db.transaction((u1, u2) => {
+            const msgInfo = db.prepare(
+                'DELETE FROM messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)'
+            ).run(u1, u2, u2, u1);
+            const contactInfo = db.prepare(
+                'DELETE FROM contacts WHERE (user1 = ? AND user2 = ?) OR (user1 = ? AND user2 = ?)'
+            ).run(u1, u2, u2, u1);
+            const settingsInfo = db.prepare(
+                'DELETE FROM chat_settings WHERE (user_username = ? AND partner_username = ?) OR (user_username = ? AND partner_username = ?)'
+            ).run(u1, u2, u2, u1);
+            const mediaDeleted = deleteMediaFilesBetween(u1, u2);
+            return {
+                messagesDeleted: msgInfo.changes,
+                contactsDeleted: contactInfo.changes,
+                settingsDeleted: settingsInfo.changes,
+                mediaDeleted,
+            };
+        });
+
+        const summary = wipeTx(openUser.username, partnerUsername);
+
+        // 3. Physically reclaim deleted pages and truncate WAL file so no deleted trace remains in SQLite files
+        try {
+            db.pragma('wal_checkpoint(TRUNCATE)');
+            db.exec('VACUUM');
+        } catch (err) {
+            console.error('SQLite VACUUM/checkpoint error after wipe:', err);
+        }
+
+        // 4. Scrub any legacy log lines referencing both users
+        scrubDebugLogForPair(openUser.username, partnerUsername);
+
+        // 5. Notify both users immediately
+        for (const sid of getOpenUserSockets(openUser.username)) {
+            io.to(sid).emit('open_chat_wiped', {
+                partnerUsername,
+                wipedBy: openUser.username,
+                summary,
+            });
+        }
+        for (const sid of getOpenUserSockets(partnerUsername)) {
+            io.to(sid).emit('open_chat_wiped', {
+                partnerUsername: openUser.username,
+                wipedBy: openUser.username,
+                summary,
+            });
+        }
+    });
+
+    // ==========================================
+    // AETHER OPEN WEBRTC VOICE CALL SIGNALING
+    // ==========================================
+    socket.on('open_call_offer', (data) => {
+        const { targetUsername, offer, callId } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return socket.emit('open_call_error', { message: 'Not logged into AETHER Open.' });
+        if (!targetUsername || targetUsername === openUser.username) {
+            return socket.emit('open_call_error', { message: 'Invalid call recipient.' });
+        }
+        if (!isContactAccepted(openUser.username, targetUsername)) {
+            return socket.emit('open_call_error', { message: 'You can only call accepted contacts.' });
+        }
+
+        const blockState = isBlockedBetween(openUser.username, targetUsername);
+        if (blockState.blockedByA) {
+            return socket.emit('open_call_error', { message: 'You blocked this user. Unblock them to place a voice call.' });
+        }
+        if (blockState.blockedByB) {
+            return socket.emit('open_call_unavailable', { targetUsername, reason: 'User is currently unavailable.' });
+        }
+
+        const targetSockets = getOpenUserSockets(targetUsername);
+        if (targetSockets.length === 0) {
+            return socket.emit('open_call_unavailable', { targetUsername, reason: 'User is currently offline.' });
+        }
+
+        if (findActiveCallForUser(openUser.username)) {
+            return socket.emit('open_call_error', { message: 'You are already in an active call.' });
+        }
+        if (findActiveCallForUser(targetUsername)) {
+            return socket.emit('open_call_unavailable', { targetUsername, reason: 'User is busy on another call.' });
+        }
+
+        const id = callId || `${openUser.username}_${targetUsername}_${Date.now()}`;
+        activeOpenCalls[id] = {
+            callId: id,
+            callerUsername: openUser.username,
+            callerNickname: openUser.nickname || '',
+            callerSocketId: socket.id,
+            calleeUsername: targetUsername,
+            calleeSocketId: null,
+            state: 'ringing',
+            startedAt: null,
+        };
+
+        socket.emit('open_call_ringing', { callId: id, targetUsername });
+
+        const targetMuted = getChatSettings(targetUsername, openUser.username).isMuted;
+        targetSockets.forEach((sid) => {
+            io.to(sid).emit('open_incoming_call', {
+                callId: id,
+                callerUsername: openUser.username,
+                callerNickname: openUser.nickname || '',
+                callerSocketId: socket.id,
+                offer,
+                isMuted: targetMuted,
+            });
+        });
+    });
+
+    socket.on('open_call_answer', (data) => {
+        const { callId, answer } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const call = activeOpenCalls[callId];
+        if (!call || call.calleeUsername !== openUser.username) return;
+
+        call.state = 'connected';
+        call.calleeSocketId = socket.id;
+        call.startedAt = Date.now();
+
+        // Dismiss ringing on callee's other tabs if logged in elsewhere
+        getOpenUserSockets(openUser.username).forEach((sid) => {
+            if (sid !== socket.id) {
+                io.to(sid).emit('open_call_handled', { callId });
+            }
+        });
+
+        io.to(call.callerSocketId).emit('open_call_answered', {
+            callId,
+            calleeUsername: openUser.username,
+            calleeNickname: openUser.nickname || '',
+            calleeSocketId: socket.id,
+            answer,
+        });
+    });
+
+    socket.on('open_call_ice', (data) => {
+        const { callId, targetUsername, candidate } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser || !candidate) return;
+
+        const call = activeOpenCalls[callId];
+        if (call) {
+            const targetSid =
+                socket.id === call.callerSocketId ? call.calleeSocketId : call.callerSocketId;
+            if (targetSid) {
+                io.to(targetSid).emit('open_call_ice', {
+                    callId,
+                    fromUsername: openUser.username,
+                    candidate,
+                });
+                return;
+            }
+        }
+
+        // Fallback while ringing before calleeSocketId is locked
+        if (targetUsername) {
+            getOpenUserSockets(targetUsername).forEach((sid) => {
+                io.to(sid).emit('open_call_ice', {
+                    callId,
+                    fromUsername: openUser.username,
+                    candidate,
+                });
+            });
+        }
+    });
+
+    socket.on('open_call_reject', (data) => {
+        const { callId, reason } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const call = activeOpenCalls[callId];
+        if (!call) return;
+
+        delete activeOpenCalls[callId];
+
+        io.to(call.callerSocketId).emit('open_call_rejected', {
+            callId,
+            byUsername: openUser.username,
+            reason: reason || 'Call declined',
+        });
+
+        getOpenUserSockets(call.calleeUsername).forEach((sid) => {
+            io.to(sid).emit('open_call_handled', { callId });
+        });
+
+        saveAndEmitCallLog(call.callerUsername, call.calleeUsername, '📞 Missed voice call');
+    });
+
+    socket.on('open_call_end', (data) => {
+        const { callId } = data;
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser) return;
+
+        const call = activeOpenCalls[callId];
+        if (!call) return;
+
+        const wasConnected = call.state === 'connected' && call.startedAt;
+        const durationSec = wasConnected ? Math.max(1, Math.round((Date.now() - call.startedAt) / 1000)) : 0;
+        delete activeOpenCalls[callId];
+
+        if (socket.id === call.callerSocketId) {
+            if (call.calleeSocketId) {
+                io.to(call.calleeSocketId).emit('open_call_ended', { callId, byUsername: openUser.username });
+            } else {
+                getOpenUserSockets(call.calleeUsername).forEach((sid) => {
+                    io.to(sid).emit('open_call_ended', { callId, byUsername: openUser.username });
+                });
+            }
+        } else {
+            io.to(call.callerSocketId).emit('open_call_ended', { callId, byUsername: openUser.username });
+        }
+
+        const logText = wasConnected
+            ? `📞 Voice call • ${formatCallDuration(durationSec)}`
+            : '📞 Cancelled voice call';
+        saveAndEmitCallLog(call.callerUsername, call.calleeUsername, logText);
+    });
+
+    // --- TERMINATE CHAT OR LEAVE GROUP ---
+    socket.on('terminate_chat', (data) => {
+        const { roomId } = data;
+        
+        if (activePrivateChats[roomId]) {
+            socket.to(roomId).emit('chat_terminated', { message: 'Partner closed the connection. Tunnel destroyed.', roomId });
+            delete activePrivateChats[roomId];
+        }
+        
+        if (activeGroups[roomId]) {
+            const group = activeGroups[roomId];
+            if (group.members.has(socket.id)) {
+                group.members.delete(socket.id);
+                socket.leave(roomId);
+                io.to(roomId).emit('receive_message', { senderId: 'SYSTEM', message: `A user left. Active members: ${group.members.size}`, roomId });
+                if (group.members.size === 0) {
+                    delete activeGroups[roomId];
+                }
+            }
+        }
+    });
+
+    // --- 5. THE KILL SWITCH (Destroys Room on Tab Close) ---
+    socket.on('disconnect', () => {
+        // Cleanup any active AETHER Open voice call for this socket
+        for (const [callId, call] of Object.entries(activeOpenCalls)) {
+            if (call.callerSocketId === socket.id || call.calleeSocketId === socket.id) {
+                const wasConnected = call.state === 'connected' && call.startedAt;
+                const durationSec = wasConnected ? Math.max(1, Math.round((Date.now() - call.startedAt) / 1000)) : 0;
+                delete activeOpenCalls[callId];
+
+                if (call.callerSocketId === socket.id) {
+                    if (call.calleeSocketId) {
+                        io.to(call.calleeSocketId).emit('open_call_ended', { callId, byUsername: call.callerUsername });
+                    } else {
+                        getOpenUserSockets(call.calleeUsername).forEach((sid) => {
+                            io.to(sid).emit('open_call_ended', { callId, byUsername: call.callerUsername });
+                        });
+                    }
+                } else {
+                    io.to(call.callerSocketId).emit('open_call_ended', { callId, byUsername: call.calleeUsername });
+                }
+
+                const logText = wasConnected
+                    ? `📞 Voice call • ${formatCallDuration(durationSec)}`
+                    : '📞 Missed voice call';
+                saveAndEmitCallLog(call.callerUsername, call.calleeUsername, logText);
+            }
+        }
+
+        // AETHER Open Cleanup
+        if (activeOpenUsers[socket.id]) {
+            const { username: disconnectedUsername, mediaToken } = activeOpenUsers[socket.id];
+            if (mediaToken) delete activeOpenTokens[mediaToken];
+            delete activeOpenUsers[socket.id];
+            if (getOpenUserSockets(disconnectedUsername).length === 0) {
+                emitPresenceUpdate(disconnectedUsername, false);
+            }
+        }
+
+        // AETHER Secure Cleanup
+        const userData = activeUsers[socket.id];
+        if (userData) {
+            console.log(`[-] Wiping data for: ${userData.userId}`);
+            
+            // Cleanup Groups (Memory Leak Fix)
+            for (const [groupId, group] of Object.entries(activeGroups)) {
+                if (group.members.has(socket.id)) {
+                    group.members.delete(socket.id);
+                    io.to(groupId).emit('receive_message', { senderId: 'SYSTEM', message: `A user left. Active members: ${group.members.size}`, roomId: groupId });
+                    if (group.members.size === 0) {
+                        console.log(`[x] Group ${groupId} empty. Erasing from RAM.`);
+                        delete activeGroups[groupId];
+                    }
+                }
+            }
+
+            // If they were in a chat, destroy the chat
+            const roomId = userData.currentRoom;
+            if (roomId && activePrivateChats[roomId]) {
+                socket.to(roomId).emit('chat_terminated', { message: 'Partner closed the connection. Room destroyed.' });
+                delete activePrivateChats[roomId]; // Erase room from RAM
+            }
+            
+            delete usersById[userData.userId]; // Erase from quick lookup
+            delete activeUsers[socket.id]; // Erase user from RAM
+        }
+    });
+});
+
+// ==========================================
+// AETHER OPEN ENCRYPTED MEDIA BLOB API
+// Server only receives/stores opaque AES-256-GCM ciphertext blobs
+// ==========================================
+app.post(
+    '/api/open/media',
+    express.raw({ type: 'application/octet-stream', limit: `${MAX_MEDIA_BYTES}b` }),
+    (req, res) => {
+        const token = req.get('X-Aether-Token');
+        const auth = token ? activeOpenTokens[token] : null;
+        if (!auth) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+
+        const rawRecipient = req.get('X-Aether-Recipient') || '';
+        let recipientUsername = rawRecipient;
+        try {
+            recipientUsername = decodeURIComponent(rawRecipient);
+        } catch { /* keep raw */ }
+
+        if (!recipientUsername || recipientUsername === auth.username) {
+            return res.status(400).json({ error: 'Invalid recipient' });
+        }
+        if (!isContactAccepted(auth.username, recipientUsername)) {
+            return res.status(403).json({ error: 'You can only send media to accepted contacts.' });
+        }
+        const blockState = isBlockedBetween(auth.username, recipientUsername);
+        if (blockState.any) {
+            return res.status(403).json({
+                error: blockState.blockedByA
+                    ? 'You blocked this user. Unblock them to send media.'
+                    : 'Media could not be delivered.',
+            });
+        }
+
+        if (!Buffer.isBuffer(req.body) || req.body.length < 28) {
+            return res.status(400).json({ error: 'Invalid encrypted media payload.' });
+        }
+        if (req.body.length > MAX_MEDIA_BYTES) {
+            return res.status(413).json({ error: 'Encrypted file exceeds 15 MB limit.' });
+        }
+
+        const mediaId = crypto.randomUUID();
+        const filePath = path.join(MEDIA_DIR, `${mediaId}.bin`);
+        try {
+            fs.writeFileSync(filePath, req.body);
+            db.prepare(
+                'INSERT INTO media_files (id, sender_id, receiver_id, size_bytes) VALUES (?, ?, ?, ?)'
+            ).run(mediaId, auth.username, recipientUsername, req.body.length);
+            return res.json({ mediaId, sizeBytes: req.body.length });
+        } catch (err) {
+            console.error('Failed storing encrypted media blob:', err);
+            try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+            return res.status(500).json({ error: 'Storage error' });
+        }
+    }
+);
+
+app.get('/api/open/media/:mediaId', (req, res) => {
+    const token = req.get('X-Aether-Token');
+    const auth = token ? activeOpenTokens[token] : null;
+    if (!auth) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const { mediaId } = req.params;
+    if (!MEDIA_ID_REGEX.test(mediaId)) {
+        return res.status(400).json({ error: 'Invalid media ID' });
+    }
+
+    const row = db.prepare('SELECT id, sender_id, receiver_id FROM media_files WHERE id = ?').get(mediaId);
+    if (!row || (row.sender_id !== auth.username && row.receiver_id !== auth.username)) {
+        return res.status(404).json({ error: 'Media not found' });
+    }
+
+    const filePath = path.join(MEDIA_DIR, `${mediaId}.bin`);
+    if (!fs.existsSync(filePath)) {
+        return res.status(404).json({ error: 'Media blob missing' });
+    }
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.sendFile(filePath);
+});
+
+// For production, serve the React build. For dev, Vite handles it.
+app.use((req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+function getLocalIpAddresses() {
+    const interfaces = os.networkInterfaces();
+    const addresses = [];
+    for (const name of Object.keys(interfaces)) {
+        for (const iface of interfaces[name]) {
+            if (iface.family === 'IPv4' && !iface.internal) {
+                addresses.push({ name, address: iface.address });
+            }
+        }
+    }
+    return addresses;
+}
+
+async function getOrCreateHttpsCreds(localIps) {
+    const certsDir = path.join(__dirname, 'certs');
+    const keyPath = path.join(certsDir, 'key.pem');
+    const certPath = path.join(certsDir, 'cert.pem');
+    const ipsPath = path.join(certsDir, 'ips.json');
+
+    const currentIps = localIps.map(i => i.address).sort();
+    if (fs.existsSync(keyPath) && fs.existsSync(certPath) && fs.existsSync(ipsPath)) {
+        try {
+            const cachedIps = JSON.parse(fs.readFileSync(ipsPath, 'utf8'));
+            if (JSON.stringify(cachedIps) === JSON.stringify(currentIps)) {
+                return {
+                    key: fs.readFileSync(keyPath, 'utf8'),
+                    cert: fs.readFileSync(certPath, 'utf8'),
+                };
+            }
+        } catch (_) { /* regenerate */ }
+    }
+
+    const altNames = [
+        { type: 2, value: 'localhost' },
+        { type: 7, ip: '127.0.0.1' },
+        ...currentIps.map(ip => ({ type: 7, ip })),
+    ];
+
+    const pems = await selfsigned.generate(
+        [{ name: 'commonName', value: 'AETHER Local Network' }],
+        {
+            days: 365,
+            keySize: 2048,
+            extensions: [{ name: 'subjectAltName', altNames }],
+        }
+    );
+
+    if (!fs.existsSync(certsDir)) fs.mkdirSync(certsDir, { recursive: true });
+    fs.writeFileSync(keyPath, pems.private);
+    fs.writeFileSync(certPath, pems.cert);
+    fs.writeFileSync(ipsPath, JSON.stringify(currentIps));
+
+    return { key: pems.private, cert: pems.cert };
+}
+
+const PORT = process.env.PORT || 3210;
+const HTTPS_PORT = process.env.HTTPS_PORT || 3211;
+const HOST = '0.0.0.0';
+
+(async () => {
+    const localIps = getLocalIpAddresses();
+    const httpServer = http.createServer(app);
+    io.attach(httpServer);
+
+    httpServer.listen(PORT, HOST, () => {
+        console.log(`=== AETHER SERVER RUNNING (LOCAL & NETWORK) ===`);
+        console.log(`Local HTTP:  http://localhost:${PORT}`);
+        localIps.forEach(ip => {
+            console.log(`Network HTTP (${ip.name}): http://${ip.address}:${PORT}`);
+        });
+    });
+
+    try {
+        const creds = await getOrCreateHttpsCreds(localIps);
+        const httpsServer = https.createServer(creds, app);
+        io.attach(httpsServer);
+
+        httpsServer.listen(HTTPS_PORT, HOST, () => {
+            console.log(`Local HTTPS: https://localhost:${HTTPS_PORT}`);
+            localIps.forEach(ip => {
+                console.log(`Network HTTPS (${ip.name} - Required for LAN Voice Calls): https://${ip.address}:${HTTPS_PORT}`);
+            });
+        });
+    } catch (err) {
+        console.error('Failed to start HTTPS server for LAN WebRTC:', err);
+    }
+})();

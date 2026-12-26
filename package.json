@@ -1,0 +1,37 @@
+{
+  "name": "aether-chat",
+  "version": "1.0.0",
+  "description": "End-to-end encrypted messaging and WebRTC voice calling with ephemeral (Secure) and persistent (Open) modes.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "npm --prefix frontend run build",
+    "setup": "npm install && npm --prefix frontend install && npm run build",
+    "dev:frontend": "npm --prefix frontend run dev"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/staticpanda08/aether-chat.git"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "chat",
+    "e2ee",
+    "webrtc",
+    "socket.io",
+    "react",
+    "encryption"
+  ],
+  "author": "StaticPanda",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "better-sqlite3": "^12.11.1",
+    "express": "^5.2.1",
+    "selfsigned": "^5.5.0",
+    "socket.io": "^4.8.3"
+  }
+}
