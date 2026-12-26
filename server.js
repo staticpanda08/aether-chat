@@ -13,12 +13,21 @@ const io = new Server({
     maxHttpBufferSize: 20 * 1024 * 1024, // 20 MB for ephemeral E2EE media relay in AETHER Secure
 });
 
-const MEDIA_DIR = path.join(__dirname, 'uploads');
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
+const MEDIA_DIR = path.join(DATA_DIR, 'uploads');
+const DEBUG_LOG_PATH = path.join(DATA_DIR, 'server_debug.log');
 const MEDIA_ID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_MEDIA_BYTES = 16 * 1024 * 1024; // ~15 MB plaintext + AES-GCM overhead
+if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+}
 if (!fs.existsSync(MEDIA_DIR)) {
     fs.mkdirSync(MEDIA_DIR, { recursive: true });
 }
+
+app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok' });
+});
 
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -166,10 +175,9 @@ function endActiveCallsBetween(userA, userB, saveLog = false) {
 }
 
 function scrubDebugLogForPair(userA, userB) {
-    const logPath = path.join(__dirname, 'server_debug.log');
-    if (!fs.existsSync(logPath)) return;
+    if (!fs.existsSync(DEBUG_LOG_PATH)) return;
     try {
-        const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
+        const lines = fs.readFileSync(DEBUG_LOG_PATH, 'utf8').split(/\r?\n/);
         const cleaned = lines.filter((line) => {
             if (!line) return false;
             // Remove lines referencing both usernames (or legacy event payloads involving the pair)
@@ -177,7 +185,7 @@ function scrubDebugLogForPair(userA, userB) {
             const hasB = line.includes(`"${userB}"`);
             return !(hasA && hasB);
         });
-        fs.writeFileSync(logPath, cleaned.length ? cleaned.join('\n') + '\n' : '');
+        fs.writeFileSync(DEBUG_LOG_PATH, cleaned.length ? cleaned.join('\n') + '\n' : '');
     } catch (err) {
         console.error('Failed to scrub server_debug.log:', err);
     }
@@ -207,8 +215,7 @@ function saveAndEmitCallLog(senderUsername, receiverUsername, content) {
 
 io.on('connection', (socket) => {
     console.log(`[+] New anonymous connection: ${socket.id}`);
-    const logFile = path.join(__dirname, 'server_debug.log');
-    fs.appendFileSync(logFile, `[+] New connection: ${socket.id}\n`);
+    fs.appendFileSync(DEBUG_LOG_PATH, `[+] New connection: ${socket.id}\n`);
 
     socket.onAny((eventName) => {
         const skipEvents = new Set([
@@ -224,7 +231,7 @@ io.on('connection', (socket) => {
             'login',
         ]);
         if (skipEvents.has(eventName)) return;
-        fs.appendFileSync(logFile, `[DEBUG] ${socket.id} Event: ${eventName}\n`);
+        fs.appendFileSync(DEBUG_LOG_PATH, `[DEBUG] ${socket.id} Event: ${eventName}\n`);
     });
     // --- 1. HANDLE LOGIN / REGISTRATION ---
     socket.on('login', (data) => {
@@ -1132,16 +1139,21 @@ function getLocalIpAddresses() {
 }
 
 async function getOrCreateHttpsCreds(localIps) {
-    const certsDir = path.join(__dirname, 'certs');
+    const certsDir = path.join(DATA_DIR, 'certs');
     const keyPath = path.join(certsDir, 'key.pem');
     const certPath = path.join(certsDir, 'cert.pem');
     const ipsPath = path.join(certsDir, 'ips.json');
 
-    const currentIps = localIps.map(i => i.address).sort();
+    const extraEntries = (process.env.EXTRA_SANS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const currentEntries = [...new Set([...localIps.map((i) => i.address), ...extraEntries])].sort();
+
     if (fs.existsSync(keyPath) && fs.existsSync(certPath) && fs.existsSync(ipsPath)) {
         try {
-            const cachedIps = JSON.parse(fs.readFileSync(ipsPath, 'utf8'));
-            if (JSON.stringify(cachedIps) === JSON.stringify(currentIps)) {
+            const cachedEntries = JSON.parse(fs.readFileSync(ipsPath, 'utf8'));
+            if (JSON.stringify(cachedEntries) === JSON.stringify(currentEntries)) {
                 return {
                     key: fs.readFileSync(keyPath, 'utf8'),
                     cert: fs.readFileSync(certPath, 'utf8'),
@@ -1150,10 +1162,13 @@ async function getOrCreateHttpsCreds(localIps) {
         } catch (_) { /* regenerate */ }
     }
 
+    const isIpv4 = (val) => /^(\d{1,3}\.){3}\d{1,3}$/.test(val);
     const altNames = [
         { type: 2, value: 'localhost' },
         { type: 7, ip: '127.0.0.1' },
-        ...currentIps.map(ip => ({ type: 7, ip })),
+        ...currentEntries.map((entry) =>
+            isIpv4(entry) ? { type: 7, ip: entry } : { type: 2, value: entry }
+        ),
     ];
 
     const pems = await selfsigned.generate(
@@ -1168,7 +1183,7 @@ async function getOrCreateHttpsCreds(localIps) {
     if (!fs.existsSync(certsDir)) fs.mkdirSync(certsDir, { recursive: true });
     fs.writeFileSync(keyPath, pems.private);
     fs.writeFileSync(certPath, pems.cert);
-    fs.writeFileSync(ipsPath, JSON.stringify(currentIps));
+    fs.writeFileSync(ipsPath, JSON.stringify(currentEntries));
 
     return { key: pems.private, cert: pems.cert };
 }
@@ -1177,13 +1192,36 @@ const PORT = process.env.PORT || 3210;
 const HTTPS_PORT = process.env.HTTPS_PORT || 3211;
 const HOST = '0.0.0.0';
 
+let httpServer = null;
+let httpsServer = null;
+
+function shutdown(signal) {
+    console.log(`\n[AETHER] Received ${signal}, shutting down cleanly...`);
+    io.close();
+    const closePromises = [];
+    if (httpServer) closePromises.push(new Promise((r) => httpServer.close(r)));
+    if (httpsServer) closePromises.push(new Promise((r) => httpsServer.close(r)));
+    Promise.allSettled(closePromises).finally(() => {
+        try {
+            db.pragma('wal_checkpoint(TRUNCATE)');
+            db.close();
+        } catch (_) {}
+        process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
 (async () => {
     const localIps = getLocalIpAddresses();
-    const httpServer = http.createServer(app);
+    httpServer = http.createServer(app);
     io.attach(httpServer);
 
     httpServer.listen(PORT, HOST, () => {
         console.log(`=== AETHER SERVER RUNNING (LOCAL & NETWORK) ===`);
+        console.log(`Data dir:    ${DATA_DIR}`);
         console.log(`Local HTTP:  http://localhost:${PORT}`);
         localIps.forEach(ip => {
             console.log(`Network HTTP (${ip.name}): http://${ip.address}:${PORT}`);
@@ -1192,7 +1230,7 @@ const HOST = '0.0.0.0';
 
     try {
         const creds = await getOrCreateHttpsCreds(localIps);
-        const httpsServer = https.createServer(creds, app);
+        httpsServer = https.createServer(creds, app);
         io.attach(httpsServer);
 
         httpsServer.listen(HTTPS_PORT, HOST, () => {
@@ -1200,6 +1238,9 @@ const HOST = '0.0.0.0';
             localIps.forEach(ip => {
                 console.log(`Network HTTPS (${ip.name} - Required for LAN Voice Calls): https://${ip.address}:${HTTPS_PORT}`);
             });
+            if (process.env.EXTRA_SANS) {
+                console.log(`Extra TLS SANs: ${process.env.EXTRA_SANS}`);
+            }
         });
     } catch (err) {
         console.error('Failed to start HTTPS server for LAN WebRTC:', err);

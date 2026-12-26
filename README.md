@@ -62,6 +62,60 @@ npm start
 
 ---
 
+## Docker & Docker Compose
+
+AETHER ships with a multi-stage [`Dockerfile`](Dockerfile) (builds the React/Vite frontend and native server dependencies cleanly into a minimal non-root `node:20-bookworm-slim` runtime image) and a [`compose.yaml`](compose.yaml) file.
+
+### Run with Docker Compose (Recommended)
+```bash
+git clone https://github.com/staticpanda08/aether-chat.git
+cd aether-chat
+docker compose up -d --build
+```
+
+To include your host's LAN IP or domain in the container's self-signed HTTPS certificate (recommended for WebRTC voice calls and Web Crypto over Wi-Fi):
+```bash
+EXTRA_SANS=192.168.1.50,aether.local docker compose up -d --build
+```
+
+Custom host ports:
+```bash
+PORT=8080 HTTPS_PORT=8443 docker compose up -d --build
+```
+
+Useful Compose commands:
+```bash
+docker compose logs -f            # Follow server logs
+docker compose ps                 # Check container health status
+docker compose pull && docker compose up -d --build   # Rebuild after git pull
+docker compose down               # Stop container (keeps all data in volume)
+docker compose down -v            # Stop AND delete all persisted data
+```
+
+### Run with Plain `docker` (Without Compose)
+```bash
+docker build -t aether-chat .
+docker run -d \
+  --name aether-chat \
+  --restart unless-stopped \
+  -p 3210:3210 \
+  -p 3211:3211 \
+  -e EXTRA_SANS=192.168.1.50 \
+  -v aether_data:/app/data \
+  aether-chat
+```
+
+### Data Persistence in Docker
+All runtime data lives inside `/app/data` (controlled by `DATA_DIR`), stored in the named Docker volume `aether_data`:
+- `aether_open.db` (+ `-wal` / `-shm`) — SQLite database (accounts, wrapped E2EE keys, ciphertext messages, contacts, settings, opaque media index)
+- `uploads/` — Encrypted media `.bin` blobs
+- `certs/` — Auto-generated self-signed TLS key & certificate
+- `server_debug.log` — Minimal non-sensitive event log
+
+> Using a single directory volume avoids SQLite WAL single-file bind-mount issues on Linux. If you prefer a host bind mount instead of a named volume, replace `- aether_data:/app/data` with `- ./data:/app/data` (ensure the folder is writable by UID `1000` / user `node`: `mkdir -p data && sudo chown -R 1000:1000 data`).
+
+---
+
 ## Accessing the App
 
 On boot, the server prints all available local and network URLs:
@@ -74,6 +128,8 @@ On boot, the server prints all available local and network URLs:
 | --- | --- | --- |
 | `PORT` | `3210` | HTTP server port |
 | `HTTPS_PORT` | `3211` | HTTPS server port (recommended for LAN/mobile) |
+| `DATA_DIR` | repo root (`/app/data` in Docker) | Directory for SQLite DB, `uploads/`, `certs/`, and logs |
+| `EXTRA_SANS` | *(empty)* | Comma-separated host IPs or domains to add to the self-signed HTTPS certificate (useful in Docker) |
 
 Example on Linux:
 ```bash
@@ -124,6 +180,9 @@ sudo systemctl enable --now aether
 aether-chat/
 ├── server.js               # Express + Socket.IO server, E2EE relay, WebRTC signaling, encrypted media API
 ├── database.js             # SQLite schema & migrations (users, contacts, messages, chat_settings, media_files)
+├── Dockerfile              # Multi-stage non-root container image
+├── compose.yaml            # Docker Compose deployment with persistent volume
+├── .dockerignore           # Keeps secrets, DBs, and build artifacts out of image context
 ├── start_aether.sh         # One-command Linux/macOS setup & startup script
 ├── Start_AETHER.bat        # One-click Windows setup & startup script
 ├── package.json            # Root scripts & server dependencies

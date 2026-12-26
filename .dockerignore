@@ -1,0 +1,33 @@
+# Dependencies & build output
+node_modules/
+frontend/node_modules/
+public/
+
+# Git & editor files
+.git/
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local runtime data & secrets (never bake into image)
+data/
+certs/
+uploads/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.env.*
+
+# Local scripts / scratch
+cmd.exe.lnk
+test_client.js
+README.md
+Start_AETHER.bat
+start_aether.sh
+compose.yaml
+Dockerfile

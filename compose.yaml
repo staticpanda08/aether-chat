@@ -1,0 +1,22 @@
+services:
+  aether:
+    build: .
+    container_name: aether-chat
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3210}:3210"
+      - "${HTTPS_PORT:-3211}:3211"
+    environment:
+      - NODE_ENV=production
+      - PORT=3210
+      - HTTPS_PORT=3211
+      - DATA_DIR=/app/data
+      # Optional: comma-separated host LAN IPs or domains to include in the self-signed HTTPS certificate
+      # Example: EXTRA_SANS=192.168.1.50,aether.local
+      - EXTRA_SANS=${EXTRA_SANS:-}
+    volumes:
+      - aether_data:/app/data
+    stop_grace_period: 10s
+
+volumes:
+  aether_data:
