@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useStore } from '../StoreContext';
 import { socket } from '../socket';
@@ -136,8 +136,8 @@ const SecureChat = ({ sessionData }) => {
   const roomAesKey = getRoomAesKey(roomId);
 
   return (
-    <div className="chat-room animate-fade-in">
-      <header className="chat-header">
+    <div className="chat-room secure-chat-room animate-fade-in">
+      <header className="chat-header secure-chat-header">
         <div className="chat-header-info">
           <div className="status-indicator"></div>
           <h3 style={{ fontSize: '1.1rem' }}>
@@ -145,17 +145,17 @@ const SecureChat = ({ sessionData }) => {
           </h3>
         </div>
         <div className="chat-actions">
-          <button className="ghost-btn" onClick={handleMinimize} style={{ padding: '8px', border: 'none' }} title="Minimize">
+          <button className="ghost-btn secure-minimize-btn" onClick={handleMinimize} title="Minimize">
             <Minus size={20} />
           </button>
-          <button className="danger-btn" onClick={handleTerminate} style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', gap: '5px' }}>
+          <button className="danger-btn secure-terminate-btn" onClick={handleTerminate}>
             <X size={16} /> Terminate
           </button>
         </div>
       </header>
 
-      <div className="chat-messages">
-        <div className="system-alert">
+      <div className="chat-messages secure-chat-messages">
+        <div className="system-alert secure-system-alert">
           <Lock size={12} style={{ verticalAlign: 'middle', marginRight: '6px' }} />
           {session.e2eeReady
             ? session.isGroup
@@ -167,7 +167,7 @@ const SecureChat = ({ sessionData }) => {
         {session.messages?.map((msg, idx) => {
           const isMe = msg.senderId === sessionData.userId;
           return (
-            <div key={idx} className={`message-bubble ${isMe ? 'message-sent' : 'message-received'}`}>
+            <div key={idx} className={`message-bubble secure-message-bubble ${isMe ? 'message-sent' : 'message-received'}`}>
               {!isMe && !session.isGroup && <div style={{ fontSize: '0.75rem', opacity: 0.7, marginBottom: '2px' }}>{msg.senderId}</div>}
               {session.isGroup && !isMe && <div style={{ fontSize: '0.75rem', color: 'var(--accent-color)', marginBottom: '2px', fontWeight: 'bold' }}>{msg.senderId}</div>}
               {msg.media ? (
@@ -209,7 +209,7 @@ const SecureChat = ({ sessionData }) => {
           </div>
         )}
 
-        <form className="chat-input-wrapper" onSubmit={handleSendMessage}>
+        <form className="chat-input-wrapper secure-chat-input" onSubmit={handleSendMessage}>
           <input
             ref={fileInputRef}
             type="file"
@@ -235,7 +235,7 @@ const SecureChat = ({ sessionData }) => {
           />
           <button
             type="submit"
-            className="primary-btn"
+            className="primary-btn secure-send-btn"
             disabled={(!message.trim() && !pendingFile) || isSendingMedia}
           >
             {isSendingMedia ? <Loader2 size={18} className="aether-spin" /> : <Send size={18} />}

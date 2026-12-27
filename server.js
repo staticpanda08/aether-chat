@@ -92,14 +92,54 @@ function findActiveCallForUser(username) {
 
 function getChatSettings(userUsername, partnerUsername) {
     const row = db.prepare(
-        'SELECT is_muted, is_blocked, is_pinned, alias FROM chat_settings WHERE user_username = ? AND partner_username = ?'
+        'SELECT is_muted, is_blocked, is_pinned, alias, last_read_message_id FROM chat_settings WHERE user_username = ? AND partner_username = ?'
     ).get(userUsername, partnerUsername);
     return {
         isMuted: !!(row && row.is_muted),
         isBlocked: !!(row && row.is_blocked),
         isPinned: !!(row && row.is_pinned),
         alias: row && row.alias ? row.alias : '',
+        lastReadMessageId: row && row.last_read_message_id ? row.last_read_message_id : 0,
     };
+}
+
+function getContactActivity(userUsername, partnerUsername, lastReadMessageId) {
+    const latest = db.prepare(
+        'SELECT id, timestamp FROM messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?) ORDER BY id DESC LIMIT 1'
+    ).get(userUsername, partnerUsername, partnerUsername, userUsername);
+    const unreadRow = db.prepare(
+        'SELECT COUNT(*) AS count FROM messages WHERE sender_id = ? AND receiver_id = ? AND id > ?'
+    ).get(partnerUsername, userUsername, lastReadMessageId || 0);
+    return {
+        lastMessageId: latest ? latest.id : 0,
+        lastMessageAt: latest ? latest.timestamp : null,
+        unreadCount: unreadRow ? unreadRow.count : 0,
+    };
+}
+
+function markChatReadUpTo(userUsername, partnerUsername, messageId = null) {
+    let targetId = messageId;
+    if (targetId === null || targetId === undefined) {
+        const latestIncoming = db.prepare(
+            'SELECT MAX(id) AS maxId FROM messages WHERE sender_id = ? AND receiver_id = ?'
+        ).get(partnerUsername, userUsername);
+        targetId = latestIncoming && latestIncoming.maxId ? latestIncoming.maxId : 0;
+    }
+
+    const current = getChatSettings(userUsername, partnerUsername);
+    const nextReadId = Math.max(current.lastReadMessageId || 0, targetId || 0);
+    db.prepare(`
+        INSERT INTO chat_settings (user_username, partner_username, last_read_message_id, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_username, partner_username) DO UPDATE SET
+            last_read_message_id = excluded.last_read_message_id,
+            updated_at = CURRENT_TIMESTAMP
+    `).run(userUsername, partnerUsername, nextReadId);
+
+    for (const sid of getOpenUserSockets(userUsername)) {
+        io.to(sid).emit('open_chat_read', { partnerUsername, lastReadMessageId: nextReadId });
+    }
+    return nextReadId;
 }
 
 function upsertChatSettings(userUsername, partnerUsername, patch = {}) {
@@ -478,12 +518,15 @@ io.on('connection', (socket) => {
         const stmt = db.prepare('SELECT * FROM contacts WHERE user1 = ? OR user2 = ?');
         const contacts = stmt.all(openUser.username, openUser.username);
         
-        // Enhance with nicknames and per-chat settings
+        // Enhance with nicknames, per-chat settings, unread counts, and recent activity
         const enhancedContacts = contacts.map(c => {
             const partnerName = c.user1 === openUser.username ? c.user2 : c.user1;
             const pStmt = db.prepare('SELECT nickname FROM users WHERE username = ?').get(partnerName);
             const settings = getChatSettings(openUser.username, partnerName);
             const blockedByPartner = getChatSettings(partnerName, openUser.username).isBlocked;
+            const activity = c.status === 'ACCEPTED'
+                ? getContactActivity(openUser.username, partnerName, settings.lastReadMessageId)
+                : { lastMessageId: 0, lastMessageAt: null, unreadCount: 0 };
             return {
                 ...c,
                 partnerName,
@@ -493,13 +536,20 @@ io.on('connection', (socket) => {
                 isPinned: settings.isPinned,
                 alias: settings.alias,
                 blockedByPartner,
+                lastMessageId: activity.lastMessageId,
+                lastMessageAt: activity.lastMessageAt,
+                unreadCount: activity.unreadCount,
             };
         });
 
-        // Sort pinned contacts to the top
+        // Sort accepted contacts: pinned first, then most recent message activity, then newest contact
         enhancedContacts.sort((a, b) => {
             if (a.status === 'ACCEPTED' && b.status === 'ACCEPTED') {
                 if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+                if ((b.lastMessageId || 0) !== (a.lastMessageId || 0)) {
+                    return (b.lastMessageId || 0) - (a.lastMessageId || 0);
+                }
+                return (b.id || 0) - (a.id || 0);
             }
             return 0;
         });
@@ -602,6 +652,17 @@ io.on('connection', (socket) => {
             }
         }
 
+        // Opening chat history marks all incoming messages from this partner as read
+        let maxIncomingId = 0;
+        for (const m of messages) {
+            if (m.sender_id === partnerUsername && m.id > maxIncomingId) {
+                maxIncomingId = m.id;
+            }
+        }
+        if (maxIncomingId > (settings.lastReadMessageId || 0)) {
+            markChatReadUpTo(openUser.username, partnerUsername, maxIncomingId);
+        }
+
         socket.emit('open_history', { 
             partnerUsername, 
             partnerNickname: partner ? partner.nickname : '',
@@ -611,6 +672,13 @@ io.on('connection', (socket) => {
             settings,
             blockedByPartner,
         });
+    });
+
+    socket.on('open_mark_read', (data) => {
+        const { partnerUsername, messageId } = data || {};
+        const openUser = activeOpenUsers[socket.id];
+        if (!openUser || !partnerUsername || partnerUsername === openUser.username) return;
+        markChatReadUpTo(openUser.username, partnerUsername, messageId ?? null);
     });
 
     socket.on('open_send_message', (data) => {
@@ -698,6 +766,9 @@ io.on('connection', (socket) => {
             'DELETE FROM messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)'
         ).run(openUser.username, partnerUsername, partnerUsername, openUser.username);
         deleteMediaFilesBetween(openUser.username, partnerUsername);
+        db.prepare(
+            'UPDATE chat_settings SET last_read_message_id = 0 WHERE (user_username = ? AND partner_username = ?) OR (user_username = ? AND partner_username = ?)'
+        ).run(openUser.username, partnerUsername, partnerUsername, openUser.username);
 
         try {
             db.pragma('wal_checkpoint(TRUNCATE)');

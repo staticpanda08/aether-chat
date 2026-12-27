@@ -205,6 +205,9 @@ const OpenChat = ({ sessionData }) => {
         (msg.sender_id === partnerUsername && msg.receiver_id === sessionData.username)
       ) {
         rawMessagesRef.current = [...rawMessagesRef.current, msg];
+        if (msg.sender_id === partnerUsername && msg.id) {
+          socket.emit('open_mark_read', { partnerUsername, messageId: msg.id });
+        }
         if (!isEncryptedEnvelope(msg.content)) {
           setMessages((prev) => [
             ...prev,

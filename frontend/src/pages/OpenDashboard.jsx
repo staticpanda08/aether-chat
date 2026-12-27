@@ -4,6 +4,45 @@ import { socket } from '../socket';
 import { MessageCircle, Plus, Users, LogOut, Check, X, Inbox, Clock, Send, Phone, Pin, BellOff, Ban } from 'lucide-react';
 import { useOpenCall } from '../OpenCallContext';
 
+const sortContactsList = (list) => {
+  return [...list].sort((a, b) => {
+    if (a.status === 'ACCEPTED' && b.status === 'ACCEPTED') {
+      if (!!a.isPinned !== !!b.isPinned) return a.isPinned ? -1 : 1;
+      if ((b.lastMessageId || 0) !== (a.lastMessageId || 0)) {
+        return (b.lastMessageId || 0) - (a.lastMessageId || 0);
+      }
+      return (b.id || 0) - (a.id || 0);
+    }
+    return 0;
+  });
+};
+
+const formatRecentTime = (ts) => {
+  if (!ts) return '';
+  try {
+    const d = new Date(ts.includes('T') ? ts : ts.replace(' ', 'T') + 'Z');
+    if (isNaN(d.getTime())) return '';
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) {
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    const yesterday = new Date(now);
+    yesterday.setDate(now.getDate() - 1);
+    const isYesterday =
+      d.getFullYear() === yesterday.getFullYear() &&
+      d.getMonth() === yesterday.getMonth() &&
+      d.getDate() === yesterday.getDate();
+    if (isYesterday) return 'Yesterday';
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  } catch {
+    return '';
+  }
+};
+
 const OpenDashboard = ({ sessionData }) => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -28,10 +67,61 @@ const OpenDashboard = ({ sessionData }) => {
   useEffect(() => {
     socket.emit('open_get_contacts');
 
-    const handleContactsList = (data) => setContacts(data);
+    const handleContactsList = (data) => setContacts(sortContactsList(data));
     const handleRefresh = () => socket.emit('open_get_contacts');
 
+    const handleReceiveMessage = (msg) => {
+      if (!msg || !sessionData?.username) return;
+      const isMine = msg.sender_id === sessionData.username;
+      const isForMe = msg.receiver_id === sessionData.username;
+      if (!isMine && !isForMe) return;
+
+      const partner = isMine ? msg.receiver_id : msg.sender_id;
+      setContacts((prev) => {
+        const exists = prev.some((c) => c.status === 'ACCEPTED' && c.partnerName === partner);
+        if (!exists) {
+          socket.emit('open_get_contacts');
+          return prev;
+        }
+        const updated = prev.map((c) => {
+          if (c.status !== 'ACCEPTED' || c.partnerName !== partner) return c;
+          return {
+            ...c,
+            lastMessageId: Math.max(c.lastMessageId || 0, msg.id || 0),
+            lastMessageAt: msg.timestamp || new Date().toISOString(),
+            unreadCount: isMine ? c.unreadCount || 0 : (c.unreadCount || 0) + 1,
+          };
+        });
+        return sortContactsList(updated);
+      });
+    };
+
+    const handleChatRead = (data) => {
+      if (!data?.partnerUsername) return;
+      setContacts((prev) =>
+        prev.map((c) =>
+          c.partnerName === data.partnerUsername ? { ...c, unreadCount: 0 } : c
+        )
+      );
+    };
+
+    const handleChatCleared = (data) => {
+      if (!data?.partnerUsername) return;
+      setContacts((prev) =>
+        sortContactsList(
+          prev.map((c) =>
+            c.partnerName === data.partnerUsername
+              ? { ...c, lastMessageId: 0, lastMessageAt: null, unreadCount: 0 }
+              : c
+          )
+        )
+      );
+    };
+
     socket.on('open_contacts_list', handleContactsList);
+    socket.on('open_receive_message', handleReceiveMessage);
+    socket.on('open_chat_read', handleChatRead);
+    socket.on('open_chat_cleared', handleChatCleared);
     socket.on('open_incoming_request', handleRefresh);
     socket.on('open_accept_success', handleRefresh);
     socket.on('open_reject_success', handleRefresh);
@@ -56,6 +146,9 @@ const OpenDashboard = ({ sessionData }) => {
 
     return () => {
       socket.off('open_contacts_list', handleContactsList);
+      socket.off('open_receive_message', handleReceiveMessage);
+      socket.off('open_chat_read', handleChatRead);
+      socket.off('open_chat_cleared', handleChatCleared);
       socket.off('open_incoming_request', handleRefresh);
       socket.off('open_accept_success', handleRefresh);
       socket.off('open_reject_success', handleRefresh);
@@ -69,7 +162,7 @@ const OpenDashboard = ({ sessionData }) => {
       socket.off('open_request_sent');
       socket.off('open_error');
     };
-  }, []);
+  }, [sessionData?.username]);
 
   const handleAddContact = (e) => {
     e.preventDefault();
@@ -102,7 +195,7 @@ const OpenDashboard = ({ sessionData }) => {
       <header className="topbar open-topbar">
         <div className="open-brand">
           <div className="open-brand-mark"><MessageCircle size={19} /></div>
-          <div><strong>AETHER <span>Open</span></strong><small>your trusted circle</small></div>
+          <div><strong>AETHER <span>Open</span></strong></div>
         </div>
         <div className="open-user-actions">
           <div className="open-user-profile"><span>{(sessionData?.nickname || sessionData?.username || '?').charAt(0).toUpperCase()}</span><div><strong>{sessionData?.nickname || sessionData?.username}</strong><small>@{sessionData?.username}</small></div></div>
@@ -115,9 +208,7 @@ const OpenDashboard = ({ sessionData }) => {
       <div className="dashboard-content">
         <section className="open-dashboard-hero">
           <div>
-            <span className="open-eyebrow">Your space</span>
-            <h1>Good to see you, {sessionData?.nickname || sessionData?.username}.</h1>
-            <p>Build a small, trusted network and keep the conversation going.</p>
+            <h1>{sessionData?.nickname || sessionData?.username}</h1>
           </div>
           <div className="open-hero-stat"><strong>{acceptedContacts.length}</strong><span>connection{acceptedContacts.length === 1 ? '' : 's'}</span></div>
         </section>
@@ -172,17 +263,32 @@ const OpenDashboard = ({ sessionData }) => {
         )}
 
         <div className="open-connections-section">
-          <div className="open-section-heading"><div><span className="open-eyebrow">People</span><h4 className="section-title">Your connections</h4></div><span>{acceptedContacts.length} total</span></div>
+          <div className="open-section-heading"><div><h4 className="section-title">Your connections</h4></div><span>{acceptedContacts.length} total</span></div>
           <div className="chat-list">
             {acceptedContacts.length === 0 ? (
-              <div className="open-empty-state"><div className="open-empty-icon"><Users size={24} /></div><h3>Your circle starts here</h3><p>Add someone you trust to start a persistent conversation.</p><button className="open-text-btn" onClick={() => setShowAddModal(true)}>Add your first connection <Plus size={15} /></button></div>
+              <div className="open-empty-state"><div className="open-empty-icon"><Users size={24} /></div><h3>No connections yet</h3><button className="open-text-btn" onClick={() => setShowAddModal(true)}>Add connection <Plus size={15} /></button></div>
             ) : (
-              acceptedContacts.map((c, i) => {
+              acceptedContacts.map((c) => {
                 const displayName = c.alias || c.partnerNickname || c.partnerName;
                 const callBlocked = c.isBlocked || c.blockedByPartner;
+                const unreadCount = c.unreadCount || 0;
+                const hasUnread = unreadCount > 0;
+                const recentTime = formatRecentTime(c.lastMessageAt);
                 return (
-                <div key={i} className="chat-item glass-panel" onClick={() => navigate(`/open/chat/${c.partnerName}`)}>
-                  <div className="open-contact-avatar">{displayName.charAt(0).toUpperCase()}</div>
+                <div
+                  key={c.partnerName}
+                  className={`chat-item glass-panel ${hasUnread ? 'has-unread' : ''}`}
+                  onClick={() => navigate(`/open/chat/${c.partnerName}`)}
+                >
+                  <div className="open-contact-avatar-wrap">
+                    <div className="open-contact-avatar">{displayName.charAt(0).toUpperCase()}</div>
+                    {hasUnread && (
+                      <span
+                        className={`open-unread-dot ${c.isMuted ? 'muted' : ''}`}
+                        title={`${unreadCount} new message${unreadCount === 1 ? '' : 's'}`}
+                      />
+                    )}
+                  </div>
                   <div className="chat-info">
                     <h4>
                       <span className="open-contact-title">
@@ -191,11 +297,31 @@ const OpenDashboard = ({ sessionData }) => {
                         {c.isMuted && <BellOff size={12} className="open-inline-icon muted" />}
                         {c.isBlocked && <Ban size={12} className="open-inline-icon danger" />}
                       </span>
-                      <span className="open-contact-tag">
-                        {c.isBlocked ? 'Blocked' : 'Open chat'}
+                      <span className="open-contact-meta">
+                        {recentTime && (
+                          <span className={`open-contact-time ${hasUnread && !c.isMuted ? 'unread' : ''}`}>
+                            {recentTime}
+                          </span>
+                        )}
+                        {hasUnread ? (
+                          <span className={`open-unread-pill ${c.isMuted ? 'muted' : ''}`}>
+                            {unreadCount > 99 ? '99+' : unreadCount}
+                          </span>
+                        ) : (
+                          <span className="open-contact-tag">
+                            {c.isBlocked ? 'Blocked' : 'Open chat'}
+                          </span>
+                        )}
                       </span>
                     </h4>
-                    <p style={{ color: 'var(--text-muted)' }}>@{c.partnerName}</p>
+                    <p style={{ color: 'var(--text-muted)' }}>
+                      @{c.partnerName}
+                      {hasUnread && (
+                        <span className={`open-new-label ${c.isMuted ? 'muted' : ''}`}>
+                          {' '}&middot; New message
+                        </span>
+                      )}
+                    </p>
                   </div>
                   <button
                     type="button"

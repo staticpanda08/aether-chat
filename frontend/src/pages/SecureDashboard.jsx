@@ -111,44 +111,45 @@ const SecureDashboard = ({ sessionData }) => {
   }, [navigate]);
 
   return (
-    <div className="dashboard-layout animate-fade-in">
-      <header className="topbar">
-        <div className="user-profile">
-          <ShieldAlert size={20} className="accent-text" />
-          <span style={{ fontWeight: 'bold' }}>{sessionData.userId}</span>
+    <div className="dashboard-layout secure-dashboard animate-fade-in">
+      <header className="topbar secure-topbar">
+        <div className="secure-brand">
+          <div className="secure-brand-mark"><Shield size={18} /></div>
+          <strong>AETHER <span>Secure</span></strong>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '15px' }}>
-          <div className="status-indicator" title="RAM Session Active"></div>
-          <button className="ghost-btn" onClick={handleLogOut} style={{ padding: '6px 12px', color: 'var(--danger)', borderColor: 'var(--danger)', fontSize: '0.85rem' }}>
-            Log Out
+        <div className="secure-user-actions">
+          <div className="secure-session-state"><span className="status-indicator" title="RAM Session Active"></span><span>{sessionData.userId}</span></div>
+          <button className="secure-logout-btn" onClick={handleLogOut}>
+            End session
           </button>
         </div>
       </header>
 
       <div className="dashboard-content">
-        <div className="action-bar">
+        <div className="secure-dashboard-heading"><h1>Secure sessions</h1><span>{Object.keys(activeSessions).length} active</span></div>
+        <div className="action-bar secure-action-bar">
           <button className="ghost-btn" onClick={() => setShowCreateGroupModal(true)}>
-            <Users size={16} style={{ marginRight: '8px', verticalAlign: 'middle' }} /> Create Group
+            <Users size={16} /> Create group
           </button>
-          <button className="fab-btn" onClick={() => setShowRequestModal(true)}>
-            <Plus size={24} />
+          <button className="secure-connect-btn" onClick={() => setShowRequestModal(true)}>
+            <Plus size={18} /> New connection
           </button>
           <button className="ghost-btn" onClick={() => setShowJoinGroupModal(true)}>
-            <ArrowRight size={16} style={{ marginRight: '8px', verticalAlign: 'middle' }} /> Join Group
+            <ArrowRight size={16} /> Join group
           </button>
         </div>
 
         {incomingRequests.length > 0 && (
-          <div style={{ marginBottom: '30px' }}>
-            <h4 className="section-title" style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}>
+          <div className="secure-request-section">
+            <h4 className="section-title secure-request-title">
               Incoming Bridge Requests
             </h4>
             <div className="chat-list">
               {incomingRequests.map((req, i) => (
-                <div key={i} className="glass-panel" style={{ padding: '15px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span><strong className="accent-text">{req.senderId}</strong> is requesting a secure chat.</span>
-                  <div style={{ display: 'flex', gap: '10px' }}>
-                    <button className="primary-btn" style={{ padding: '8px 16px', width: 'auto' }} onClick={() => handleAcceptRequest(req.senderSocketId)}>Accept</button>
+                <div key={i} className="glass-panel secure-request-row">
+                  <span><strong>{req.senderId}</strong> is requesting a secure chat.</span>
+                  <div className="secure-request-actions">
+                    <button className="primary-btn secure-primary-btn" onClick={() => handleAcceptRequest(req.senderSocketId)}>Accept</button>
                     <button className="danger-btn" onClick={() => handleRejectRequest(req.senderSocketId)}>Reject</button>
                   </div>
                 </div>
@@ -157,16 +158,14 @@ const SecureDashboard = ({ sessionData }) => {
           </div>
         )}
 
-        <div>
-          <h4 className="section-title">Active Volatile Tunnels</h4>
+        <div className="secure-tunnels-section">
+          <h4 className="section-title">Active tunnels</h4>
           <div className="chat-list">
             {Object.keys(activeSessions).length === 0 ? (
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', textAlign: 'center', marginTop: '20px' }}>
-                No active connections in memory.
-              </p>
+              <div className="secure-empty-state"><ShieldAlert size={22} /><span>No active sessions</span></div>
             ) : (
               Object.entries(activeSessions).map(([roomId, session]) => (
-                <div key={roomId} className="chat-item glass-panel" onClick={() => handleUnlockClick(roomId)}>
+                <div key={roomId} className="chat-item glass-panel secure-session-row" onClick={() => handleUnlockClick(roomId)}>
                   <div className="chat-info">
                     <h4>{session.partnerId}</h4>
                     <p>Encrypted Tunnel Active</p>

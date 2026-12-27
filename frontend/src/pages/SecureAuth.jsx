@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Shield } from 'lucide-react';
+import { ArrowLeft, ShieldCheck } from 'lucide-react';
 import { socket } from '../socket';
 
 const SecureAuth = ({ setSessionData }) => {
@@ -50,55 +50,52 @@ const SecureAuth = ({ setSessionData }) => {
   };
 
   return (
-    <div className="auth-container animate-fade-in">
-      <div className="auth-box glass-panel">
-        <div className="auth-header">
-          <Shield className="mode-icon" style={{ fontSize: '2.5rem', marginBottom: '10px' }} />
-          <h2>AETHER <span className="badge">SECURE</span></h2>
-          <p className="landing-subtitle" style={{ fontSize: '0.9rem', marginBottom: 0, marginTop: '10px' }}>
-            Volatile RAM Session Initialization
-          </p>
+    <div className="auth-container secure-auth-page animate-fade-in">
+      <div className="secure-auth-grid" />
+      <div className="auth-box glass-panel secure-auth-card">
+        <div className="auth-header secure-auth-header">
+          <div className="secure-auth-mark"><ShieldCheck size={23} /></div>
+          <h2>AETHER <span>Secure</span></h2>
         </div>
 
-        {error && <div className="system-alert" style={{ background: 'rgba(239, 68, 68, 0.2)', color: '#FCA5A5', borderColor: '#EF4444' }}>{error}</div>}
+        {error && <div className="system-alert secure-auth-error">{error}</div>}
 
-        <form onSubmit={handleInitialize}>
-          <input 
+        <form onSubmit={handleInitialize} className="secure-auth-form">
+          <div className="secure-input-group"><label>User ID</label><input 
             type="text" 
-            placeholder="Create your ephemeral User ID" 
+            placeholder="Ephemeral ID" 
             value={userId}
             onChange={(e) => setUserId(e.target.value)}
             autoComplete="off"
             required
-          />
-          <input 
+          /></div>
+          <div className="secure-input-group"><label>Password</label><input 
             type="password" 
-            placeholder="Session Password (For You)" 
+            placeholder="Session password" 
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="off"
             required
-          />
-          <input 
+          /></div>
+          <div className="secure-input-group"><label>Connection passcode</label><input 
             type="password" 
-            placeholder="Connection Passcode (Give to partner)" 
+            placeholder="Share with your contact" 
             value={passcode}
             onChange={(e) => setPasscode(e.target.value)}
             autoComplete="off"
             required
-          />
+          /></div>
           
-          <button type="submit" className="primary-btn" style={{ marginTop: '10px' }}>
-            INITIALIZE SESSION
+          <button type="submit" className="primary-btn secure-primary-btn">
+            Initialize session
           </button>
           
           <button 
             type="button" 
-            className="ghost-btn" 
-            style={{ marginTop: '15px' }}
+            className="ghost-btn secure-back-portal"
             onClick={() => navigate('/')}
           >
-            Cancel
+            <ArrowLeft size={16} /> Back to Portal
           </button>
         </form>
       </div>

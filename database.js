@@ -70,7 +70,7 @@ const initSchema = () => {
         );
     `);
 
-    // Per-user per-chat settings table (mute, block, pin, alias)
+    // Per-user per-chat settings table (mute, block, pin, alias, read cursor)
     db.exec(`
         CREATE TABLE IF NOT EXISTS chat_settings (
             user_username TEXT NOT NULL,
@@ -79,12 +79,19 @@ const initSchema = () => {
             is_blocked INTEGER NOT NULL DEFAULT 0,
             is_pinned INTEGER NOT NULL DEFAULT 0,
             alias TEXT DEFAULT '',
+            last_read_message_id INTEGER NOT NULL DEFAULT 0,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (user_username, partner_username),
             FOREIGN KEY (user_username) REFERENCES users(username),
             FOREIGN KEY (partner_username) REFERENCES users(username)
         );
     `);
+
+    // Migrate existing chat_settings table if last_read_message_id is missing
+    const settingsCols = new Set(db.prepare('PRAGMA table_info(chat_settings)').all().map(c => c.name));
+    if (!settingsCols.has('last_read_message_id')) {
+        db.exec('ALTER TABLE chat_settings ADD COLUMN last_read_message_id INTEGER NOT NULL DEFAULT 0;');
+    }
 
     // Opaque encrypted media blob index (NO filename, NO MIME type, NO content stored)
     db.exec(`

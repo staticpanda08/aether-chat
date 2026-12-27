@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { socket } from '../socket';
-import { ArrowLeft, MessageCircle, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, MessageCircle } from 'lucide-react';
 import {
   isWebCryptoAvailable,
   createEncryptedKeyBundle,
@@ -150,11 +150,7 @@ const OpenAuth = ({ setOpenSessionData }) => {
         
         <div className="auth-header open-auth-header">
           <div className="open-auth-mark"><MessageCircle size={23} /></div>
-          <div className="open-eyebrow"><ShieldCheck size={14} /> End-to-end encrypted</div>
           <h2>AETHER <span>Open</span></h2>
-          <p>
-            {isRegistering ? 'Register your E2EE persistent identity.' : 'Login to unlock your encrypted chats.'}
-          </p>
         </div>
         
         {error && <div className="system-alert open-auth-error">{error}</div>}
@@ -206,7 +202,7 @@ const OpenAuth = ({ setOpenSessionData }) => {
             {isWorking
               ? 'Please wait...'
               : isRegistering
-              ? 'Create encrypted account'
+              ? 'Create account'
               : 'Continue to Open'}
           </button>
         </form>
