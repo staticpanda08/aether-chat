@@ -20,6 +20,7 @@ import {
 import { useOpenCall } from '../OpenCallContext';
 import OpenChatSettingsPanel from '../components/OpenChatSettingsPanel';
 import EncryptedMediaBubble from '../components/EncryptedMediaBubble';
+import { getAvatarGradient } from '../utils/avatarColors';
 import {
   deriveConversationKey,
   encryptMessage,
@@ -44,6 +45,8 @@ const OpenChat = ({ sessionData }) => {
   const { callState, startVoiceCall } = useOpenCall();
   const [messages, setMessages] = useState([]);
   const [partnerNickname, setPartnerNickname] = useState('');
+  const [partnerBio, setPartnerBio] = useState('');
+  const [partnerAvatarColor, setPartnerAvatarColor] = useState('emerald');
   const [isOnline, setIsOnline] = useState(false);
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [blockedByPartner, setBlockedByPartner] = useState(false);
@@ -58,6 +61,8 @@ const OpenChat = ({ sessionData }) => {
   const [isUploadingMedia, setIsUploadingMedia] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [lightboxImage, setLightboxImage] = useState(null); // { url, name }
+  const [partnerLastReadId, setPartnerLastReadId] = useState(0);
+  const [partnerIsTyping, setPartnerIsTyping] = useState(false);
   const chatEndRef = useRef(null);
   const inputRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -66,6 +71,35 @@ const OpenChat = ({ sessionData }) => {
   const sharedKeyRef = useRef(null);
   const rawMessagesRef = useRef([]);
   const mediaUrlsRef = useRef(new Map());
+  const typingStopTimerRef = useRef(null);
+  const partnerTypingTimeoutRef = useRef(null);
+  const lastTypingEmitRef = useRef(0);
+  const isTypingEmittedRef = useRef(false);
+
+  const emitTyping = (typing) => {
+    if (!socket.connected || settings.isBlocked || blockedByPartner) return;
+    if (typing) {
+      const now = Date.now();
+      if (!isTypingEmittedRef.current || now - lastTypingEmitRef.current > 1500) {
+        socket.emit('open_typing', { partnerUsername, isTyping: true });
+        isTypingEmittedRef.current = true;
+        lastTypingEmitRef.current = now;
+      }
+      if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = setTimeout(() => {
+        if (isTypingEmittedRef.current) {
+          socket.emit('open_typing', { partnerUsername, isTyping: false });
+          isTypingEmittedRef.current = false;
+        }
+      }, 2200);
+    } else {
+      if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+      if (isTypingEmittedRef.current) {
+        socket.emit('open_typing', { partnerUsername, isTyping: false });
+        isTypingEmittedRef.current = false;
+      }
+    }
+  };
 
   const revokeAllMediaUrls = () => {
     for (const url of mediaUrlsRef.current.values()) {
@@ -113,6 +147,8 @@ const OpenChat = ({ sessionData }) => {
     rawMessagesRef.current = [];
     setE2eeStatus('loading');
     setSafetyNumber('');
+    setPartnerLastReadId(0);
+    setPartnerIsTyping(false);
     revokeAllMediaUrls();
     clearPendingFile();
     socket.emit('open_get_history', { partnerUsername });
@@ -185,9 +221,14 @@ const OpenChat = ({ sessionData }) => {
         const list = data.messages || [];
         rawMessagesRef.current = list;
         setPartnerNickname(data.partnerNickname || '');
+        setPartnerBio(data.partnerBio || '');
+        if (data.partnerAvatarColor) setPartnerAvatarColor(data.partnerAvatarColor);
         if (typeof data.isOnline === 'boolean') setIsOnline(data.isOnline);
         if (data.settings) setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
         setBlockedByPartner(!!data.blockedByPartner);
+        if (typeof data.partnerLastReadMessageId === 'number') {
+          setPartnerLastReadId((prev) => Math.max(prev, data.partnerLastReadMessageId));
+        }
         await setupKeyAndDecrypt(data.partnerPublicKey, list);
       }
     };
@@ -205,8 +246,12 @@ const OpenChat = ({ sessionData }) => {
         (msg.sender_id === partnerUsername && msg.receiver_id === sessionData.username)
       ) {
         rawMessagesRef.current = [...rawMessagesRef.current, msg];
-        if (msg.sender_id === partnerUsername && msg.id) {
-          socket.emit('open_mark_read', { partnerUsername, messageId: msg.id });
+        if (msg.sender_id === partnerUsername) {
+          setPartnerIsTyping(false);
+          if (partnerTypingTimeoutRef.current) clearTimeout(partnerTypingTimeoutRef.current);
+          if (msg.id) {
+            socket.emit('open_mark_read', { partnerUsername, messageId: msg.id });
+          }
         }
         if (!isEncryptedEnvelope(msg.content)) {
           setMessages((prev) => [
@@ -220,9 +265,34 @@ const OpenChat = ({ sessionData }) => {
       }
     };
 
+    const handlePartnerProfileUpdated = (data) => {
+      if (data.partnerUsername !== partnerUsername) return;
+      if (typeof data.nickname === 'string') setPartnerNickname(data.nickname);
+      if (typeof data.bio === 'string') setPartnerBio(data.bio);
+      if (data.avatarColor) setPartnerAvatarColor(data.avatarColor);
+    };
+
     const handlePresenceUpdate = (data) => {
       if (data.username === partnerUsername) {
         setIsOnline(data.isOnline);
+        if (!data.isOnline) setPartnerIsTyping(false);
+      }
+    };
+
+    const handlePartnerRead = (data) => {
+      if (data.partnerUsername === partnerUsername && typeof data.lastReadMessageId === 'number') {
+        setPartnerLastReadId((prev) => Math.max(prev, data.lastReadMessageId));
+      }
+    };
+
+    const handlePartnerTyping = (data) => {
+      if (data.partnerUsername !== partnerUsername) return;
+      if (partnerTypingTimeoutRef.current) clearTimeout(partnerTypingTimeoutRef.current);
+      if (data.isTyping) {
+        setPartnerIsTyping(true);
+        partnerTypingTimeoutRef.current = setTimeout(() => setPartnerIsTyping(false), 4500);
+      } else {
+        setPartnerIsTyping(false);
       }
     };
 
@@ -245,6 +315,7 @@ const OpenChat = ({ sessionData }) => {
       if (data.partnerUsername === partnerUsername) {
         rawMessagesRef.current = [];
         revokeAllMediaUrls();
+        setPartnerLastReadId(0);
         setMessages([]);
         flashNotice(
           data.clearedBy === sessionData.username
@@ -275,10 +346,19 @@ const OpenChat = ({ sessionData }) => {
       }
     };
 
+    const handleSessionResumed = () => {
+      // Re-sync history & online status after any idle disconnect or mobile sleep
+      socket.emit('open_get_history', { partnerUsername });
+    };
+
     socket.on('open_history', handleHistory);
+    socket.on('open_session_resumed', handleSessionResumed);
     socket.on('open_partner_pubkey_updated', handlePartnerPubkeyUpdated);
     socket.on('open_receive_message', handleReceiveMessage);
     socket.on('open_presence_update', handlePresenceUpdate);
+    socket.on('open_partner_profile_updated', handlePartnerProfileUpdated);
+    socket.on('open_partner_read', handlePartnerRead);
+    socket.on('open_partner_typing', handlePartnerTyping);
     socket.on('open_chat_settings_updated', handleSettingsUpdated);
     socket.on('open_partner_block_status', handlePartnerBlockStatus);
     socket.on('open_chat_cleared', handleChatCleared);
@@ -289,10 +369,20 @@ const OpenChat = ({ sessionData }) => {
       cancelled = true;
       revokeAllMediaUrls();
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+      if (partnerTypingTimeoutRef.current) clearTimeout(partnerTypingTimeoutRef.current);
+      if (isTypingEmittedRef.current && socket.connected) {
+        socket.emit('open_typing', { partnerUsername, isTyping: false });
+        isTypingEmittedRef.current = false;
+      }
       socket.off('open_history', handleHistory);
+      socket.off('open_session_resumed', handleSessionResumed);
       socket.off('open_partner_pubkey_updated', handlePartnerPubkeyUpdated);
       socket.off('open_receive_message', handleReceiveMessage);
       socket.off('open_presence_update', handlePresenceUpdate);
+      socket.off('open_partner_profile_updated', handlePartnerProfileUpdated);
+      socket.off('open_partner_read', handlePartnerRead);
+      socket.off('open_partner_typing', handlePartnerTyping);
       socket.off('open_chat_settings_updated', handleSettingsUpdated);
       socket.off('open_partner_block_status', handlePartnerBlockStatus);
       socket.off('open_chat_cleared', handleChatCleared);
@@ -303,13 +393,59 @@ const OpenChat = ({ sessionData }) => {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  }, [messages, partnerIsTyping]);
+
+  const emitMessageWithResume = (encryptedPayload) => {
+    return new Promise((resolve) => {
+      const sendOnce = (allowRetry) => {
+        if (!socket.connected) {
+          socket.connect();
+          return resolve({ ok: false, error: 'Reconnecting to server. Please try again in a moment.' });
+        }
+        socket.timeout(8000).emit(
+          'open_send_message',
+          { receiverUsername: partnerUsername, message: encryptedPayload },
+          (err, ack) => {
+            if (!err && ack?.ok) {
+              return resolve({ ok: true, id: ack.id });
+            }
+            if (allowRetry && ack?.error === 'SESSION_EXPIRED' && sessionData.mediaToken) {
+              socket.timeout(5000).emit(
+                'open_resume_session',
+                { token: sessionData.mediaToken },
+                (rErr, rAck) => {
+                  if (!rErr && rAck?.ok) {
+                    sendOnce(false);
+                  } else {
+                    resolve({ ok: false, error: 'Session expired. Please sign in again.' });
+                  }
+                }
+              );
+              return;
+            }
+            resolve({
+              ok: false,
+              error: ack?.error || (err ? 'Send timed out. Check your connection and retry.' : 'Message could not be sent.'),
+            });
+          }
+        );
+      };
+      sendOnce(true);
+    });
+  };
 
   const handleSendMessage = async (e) => {
     e.preventDefault();
     if (settings.isBlocked || blockedByPartner || isUploadingMedia) return;
     const txt = inputValue.trim();
     if (!txt && !pendingFile) return;
+    emitTyping(false);
+
+    if (!socket.connected) {
+      socket.connect();
+      flashNotice('Reconnecting to server... Please wait a moment and press Enter again.');
+      return;
+    }
 
     if (!sharedKeyRef.current) {
       flashNotice(
@@ -351,7 +487,10 @@ const OpenChat = ({ sessionData }) => {
           caption: txt,
         });
         const encryptedPayload = await encryptMessage(sharedKeyRef.current, mediaJson);
-        socket.emit('open_send_message', { receiverUsername: partnerUsername, message: encryptedPayload });
+        const sendResult = await emitMessageWithResume(encryptedPayload);
+        if (!sendResult.ok) {
+          throw new Error(sendResult.error);
+        }
 
         clearPendingFile();
         setInputValue('');
@@ -367,8 +506,12 @@ const OpenChat = ({ sessionData }) => {
 
     try {
       const encryptedPayload = await encryptMessage(sharedKeyRef.current, txt);
-      socket.emit('open_send_message', { receiverUsername: partnerUsername, message: encryptedPayload });
       setInputValue('');
+      const sendResult = await emitMessageWithResume(encryptedPayload);
+      if (!sendResult.ok) {
+        setInputValue((prev) => prev || txt);
+        flashNotice(sendResult.error);
+      }
       if (inputRef.current) inputRef.current.focus();
     } catch (err) {
       console.error('Encryption failed:', err);
@@ -479,7 +622,7 @@ const OpenChat = ({ sessionData }) => {
             onClick={() => setShowSettings(true)}
             title="Open chat settings"
           >
-            <div className="open-avatar">
+            <div className="open-avatar" style={{ background: getAvatarGradient(partnerAvatarColor) }}>
               {avatarInitial}
             </div>
 
@@ -493,6 +636,8 @@ const OpenChat = ({ sessionData }) => {
               <span className="open-header-status">
                 {settings.isBlocked ? (
                   <span style={{ color: '#fca5a5' }}>Blocked</span>
+                ) : partnerIsTyping ? (
+                  <span className="open-typing-status">typing...</span>
                 ) : isOnline ? (
                   <>
                     <span className="open-status-dot"></span>
@@ -621,11 +766,26 @@ const OpenChat = ({ sessionData }) => {
                     <Lock size={11} style={{ opacity: 0.7 }} title="End-to-end encrypted" />
                   )}
                   <span>{formatTime(msg.timestamp)}</span>
-                  {isMine && <CheckCheck size={14} color="#6EE7B7" />}
+                  {isMine && (
+                    <CheckCheck
+                      size={14}
+                      color={msg.id && msg.id <= partnerLastReadId ? '#38bdf8' : 'rgba(255, 255, 255, 0.55)'}
+                      title={msg.id && msg.id <= partnerLastReadId ? 'Read' : 'Sent'}
+                    />
+                  )}
                 </div>
               </div>
             );
           })
+        )}
+        {partnerIsTyping && (
+          <div className="open-bubble open-bubble-received open-typing-bubble" aria-label="Partner is typing">
+            <span className="open-typing-dots">
+              <span />
+              <span />
+              <span />
+            </span>
+          </div>
         )}
         <div ref={chatEndRef} />
       </div>
@@ -697,7 +857,11 @@ const OpenChat = ({ sessionData }) => {
               className="open-input-field"
               placeholder={pendingFile ? 'Add an encrypted caption (optional)...' : 'Type a message...'}
               value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
+              onChange={(e) => {
+                setInputValue(e.target.value);
+                emitTyping(Boolean(e.target.value.trim()));
+              }}
+              onBlur={() => emitTyping(false)}
               onPaste={handlePaste}
               disabled={isUploadingMedia}
               autoFocus
@@ -740,6 +904,8 @@ const OpenChat = ({ sessionData }) => {
         onClose={() => setShowSettings(false)}
         partnerUsername={partnerUsername}
         partnerNickname={partnerNickname}
+        partnerBio={partnerBio}
+        partnerAvatarColor={partnerAvatarColor}
         isOnline={isOnline}
         settings={settings}
         blockedByPartner={blockedByPartner}

@@ -16,12 +16,15 @@ import {
   Eraser,
   ShieldCheck,
 } from 'lucide-react';
+import { getAvatarGradient } from '../utils/avatarColors';
 
 const OpenChatSettingsPanel = ({
   isOpen,
   onClose,
   partnerUsername,
   partnerNickname,
+  partnerBio,
+  partnerAvatarColor,
   isOnline,
   settings,
   blockedByPartner,
@@ -165,10 +168,20 @@ const OpenChatSettingsPanel = ({
         <div className="open-settings-body">
           {/* Contact Summary */}
           <div className="open-settings-profile">
-            <div className="open-avatar open-settings-avatar">{avatarInitial}</div>
+            <div
+              className="open-avatar open-settings-avatar"
+              style={{ background: getAvatarGradient(partnerAvatarColor) }}
+            >
+              {avatarInitial}
+            </div>
             <div className="open-settings-profile-info">
               <strong>{displayName}</strong>
               <span>@{partnerUsername}</span>
+              {partnerBio && (
+                <small style={{ color: '#c9d8d2', fontSize: '0.78rem', marginTop: 3, lineHeight: 1.35 }}>
+                  {partnerBio}
+                </small>
+              )}
               <div className="open-settings-badges">
                 {settings?.isBlocked ? (
                   <span className="open-chip danger">Blocked</span>

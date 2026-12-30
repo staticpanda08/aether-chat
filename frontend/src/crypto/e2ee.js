@@ -262,6 +262,18 @@ export async function computeSafetyFingerprint(pubJwkA, pubJwkB) {
   return hex.match(/.{1,4}/g).join(' ');
 }
 
+// Compute a fingerprint for a single user's own public key
+export async function computePublicKeyFingerprint(pubJwk) {
+  assertWebCrypto();
+  const obj = typeof pubJwk === 'string' ? JSON.parse(pubJwk) : pubJwk;
+  const norm = `${obj.x || ''}.${obj.y || ''}`;
+  const digest = new Uint8Array(await window.crypto.subtle.digest('SHA-256', TEXT_ENCODER.encode(norm)));
+  const hex = Array.from(digest.subarray(0, 12))
+    .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+    .join('');
+  return hex.match(/.{1,4}/g).join(' ');
+}
+
 // ==========================================
 // E2EE BINARY MEDIA HELPERS
 // ==========================================

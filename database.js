@@ -25,21 +25,31 @@ const initSchema = () => {
             e2ee_encrypted_private_key TEXT,
             e2ee_key_salt TEXT,
             e2ee_key_iv TEXT,
+            bio TEXT DEFAULT '',
+            avatar_color TEXT DEFAULT 'emerald',
+            show_online_status INTEGER NOT NULL DEFAULT 1,
+            send_read_receipts INTEGER NOT NULL DEFAULT 1,
+            show_typing INTEGER NOT NULL DEFAULT 1,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
     `);
 
-    // Migrate existing users table if E2EE columns are missing
+    // Migrate existing users table if E2EE or profile columns are missing
     const userCols = new Set(db.prepare('PRAGMA table_info(users)').all().map(c => c.name));
-    const e2eeCols = [
-        'e2ee_public_key',
-        'e2ee_encrypted_private_key',
-        'e2ee_key_salt',
-        'e2ee_key_iv',
+    const userMigrations = [
+        ['e2ee_public_key', 'TEXT'],
+        ['e2ee_encrypted_private_key', 'TEXT'],
+        ['e2ee_key_salt', 'TEXT'],
+        ['e2ee_key_iv', 'TEXT'],
+        ['bio', "TEXT DEFAULT ''"],
+        ['avatar_color', "TEXT DEFAULT 'emerald'"],
+        ['show_online_status', 'INTEGER NOT NULL DEFAULT 1'],
+        ['send_read_receipts', 'INTEGER NOT NULL DEFAULT 1'],
+        ['show_typing', 'INTEGER NOT NULL DEFAULT 1'],
     ];
-    for (const col of e2eeCols) {
+    for (const [col, def] of userMigrations) {
         if (!userCols.has(col)) {
-            db.exec(`ALTER TABLE users ADD COLUMN ${col} TEXT;`);
+            db.exec(`ALTER TABLE users ADD COLUMN ${col} ${def};`);
         }
     }
 

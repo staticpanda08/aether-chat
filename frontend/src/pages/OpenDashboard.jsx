@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { socket } from '../socket';
 import { MessageCircle, Plus, Users, LogOut, Check, X, Inbox, Clock, Send, Phone, Pin, BellOff, Ban } from 'lucide-react';
 import { useOpenCall } from '../OpenCallContext';
+import { getAvatarGradient } from '../utils/avatarColors';
 
 const sortContactsList = (list) => {
   return [...list].sort((a, b) => {
@@ -119,6 +120,7 @@ const OpenDashboard = ({ sessionData }) => {
     };
 
     socket.on('open_contacts_list', handleContactsList);
+    socket.on('open_session_resumed', handleRefresh);
     socket.on('open_receive_message', handleReceiveMessage);
     socket.on('open_chat_read', handleChatRead);
     socket.on('open_chat_cleared', handleChatCleared);
@@ -131,6 +133,7 @@ const OpenDashboard = ({ sessionData }) => {
     socket.on('open_request_cancelled', handleRefresh);
     socket.on('open_chat_settings_updated', handleRefresh);
     socket.on('open_partner_block_status', handleRefresh);
+    socket.on('open_partner_profile_updated', handleRefresh);
     socket.on('open_chat_wiped', handleRefresh);
 
     socket.on('open_request_sent', (data) => {
@@ -146,6 +149,7 @@ const OpenDashboard = ({ sessionData }) => {
 
     return () => {
       socket.off('open_contacts_list', handleContactsList);
+      socket.off('open_session_resumed', handleRefresh);
       socket.off('open_receive_message', handleReceiveMessage);
       socket.off('open_chat_read', handleChatRead);
       socket.off('open_chat_cleared', handleChatCleared);
@@ -158,6 +162,7 @@ const OpenDashboard = ({ sessionData }) => {
       socket.off('open_request_cancelled', handleRefresh);
       socket.off('open_chat_settings_updated', handleRefresh);
       socket.off('open_partner_block_status', handleRefresh);
+      socket.off('open_partner_profile_updated', handleRefresh);
       socket.off('open_chat_wiped', handleRefresh);
       socket.off('open_request_sent');
       socket.off('open_error');
@@ -183,7 +188,8 @@ const OpenDashboard = ({ sessionData }) => {
   };
 
   const handleLogOut = () => {
-    window.location.href = '/'; 
+    socket.emit('open_logout');
+    setTimeout(() => { window.location.href = '/'; }, 100);
   };
 
   const incomingRequests = contacts.filter(c => c.status === 'PENDING' && c.user2 === sessionData?.username);
@@ -198,7 +204,20 @@ const OpenDashboard = ({ sessionData }) => {
           <div><strong>AETHER <span>Open</span></strong></div>
         </div>
         <div className="open-user-actions">
-          <div className="open-user-profile"><span>{(sessionData?.nickname || sessionData?.username || '?').charAt(0).toUpperCase()}</span><div><strong>{sessionData?.nickname || sessionData?.username}</strong><small>@{sessionData?.username}</small></div></div>
+          <button
+            type="button"
+            className="open-user-profile open-user-profile-btn"
+            onClick={() => navigate('/open/profile')}
+            title="Open profile & settings"
+          >
+            <span style={{ background: getAvatarGradient(sessionData?.avatarColor), color: '#fff', border: 'none' }}>
+              {(sessionData?.nickname || sessionData?.username || '?').charAt(0).toUpperCase()}
+            </span>
+            <div>
+              <strong>{sessionData?.nickname || sessionData?.username}</strong>
+              <small>@{sessionData?.username}</small>
+            </div>
+          </button>
           <button className="open-logout-btn" onClick={handleLogOut} title="Leave AETHER Open">
             <LogOut size={16} />
           </button>
@@ -281,7 +300,12 @@ const OpenDashboard = ({ sessionData }) => {
                   onClick={() => navigate(`/open/chat/${c.partnerName}`)}
                 >
                   <div className="open-contact-avatar-wrap">
-                    <div className="open-contact-avatar">{displayName.charAt(0).toUpperCase()}</div>
+                    <div
+                      className="open-contact-avatar"
+                      style={{ background: getAvatarGradient(c.partnerAvatarColor), color: '#fff', border: 'none' }}
+                    >
+                      {displayName.charAt(0).toUpperCase()}
+                    </div>
                     {hasUnread && (
                       <span
                         className={`open-unread-dot ${c.isMuted ? 'muted' : ''}`}

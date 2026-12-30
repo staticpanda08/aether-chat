@@ -2243,6 +2243,317 @@ button {
   color: #fcd34d;
 }
 
+.open-reconnect-banner {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1500;
+  padding: 6px 16px;
+  border-radius: 999px;
+  background: rgba(120, 53, 15, 0.92);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fef3c7;
+  font-size: 0.78rem;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+/* ==========================================
+   AETHER OPEN - TYPING INDICATOR
+   ========================================== */
+
+.open-typing-status {
+  color: #63d3a2;
+  font-weight: 600;
+  font-style: italic;
+}
+
+.open-typing-bubble {
+  padding: 12px 16px !important;
+  min-width: auto !important;
+  width: fit-content;
+}
+
+.open-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.open-typing-dots span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #63d3a2;
+  opacity: 0.4;
+  animation: openTypingBounce 1.2s infinite ease-in-out;
+}
+
+.open-typing-dots span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.open-typing-dots span:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes openTypingBounce {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+/* ==========================================
+   AETHER OPEN - PROFILE & SETTINGS PAGE
+   ========================================== */
+
+.open-user-profile-btn {
+  padding: 5px 10px 5px 5px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  transition: background 0.18s, border-color 0.18s;
+}
+
+.open-user-profile-btn:hover {
+  background: rgba(99, 211, 162, 0.08);
+  border-color: var(--open-line);
+}
+
+.open-profile-content {
+  max-width: 720px !important;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: 48px !important;
+}
+
+.open-profile-card {
+  padding: 22px;
+  border-color: var(--open-line);
+  background: rgba(11, 30, 30, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.open-profile-card.open-profile-danger {
+  border-color: rgba(239, 68, 68, 0.28);
+}
+
+.open-profile-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.open-profile-avatar {
+  width: 74px;
+  height: 74px;
+  font-size: 1.9rem;
+}
+
+.open-profile-hero-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.open-profile-hero-meta h2 {
+  font-size: 1.45rem;
+  color: var(--open-ink);
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.open-profile-hero-meta small {
+  color: var(--open-muted);
+  font-size: 0.76rem;
+}
+
+.open-copy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--open-line);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--open-green);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.open-copy-chip:hover {
+  border-color: rgba(99, 211, 162, 0.45);
+  background: rgba(99, 211, 162, 0.12);
+}
+
+.open-profile-colors {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--open-line);
+}
+
+.open-color-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.open-color-swatch {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 0.15s, border-color 0.15s;
+}
+
+.open-color-swatch:hover {
+  transform: scale(1.08);
+}
+
+.open-color-swatch.selected {
+  border-color: #fff;
+  box-shadow: 0 0 0 3px rgba(99, 211, 162, 0.35);
+}
+
+.open-profile-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.open-profile-form input {
+  margin-bottom: 0;
+  border-radius: 11px;
+  background: rgba(2, 14, 14, 0.5);
+  border-color: var(--open-line);
+  color: var(--open-ink);
+}
+
+.open-profile-form input:focus,
+.open-profile-textarea:focus {
+  border-color: rgba(99, 211, 162, 0.65);
+  box-shadow: 0 0 0 4px rgba(99, 211, 162, 0.09);
+  outline: none;
+}
+
+.open-profile-textarea {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--open-line);
+  background: rgba(2, 14, 14, 0.5);
+  color: var(--open-ink);
+  font-size: 0.92rem;
+  resize: vertical;
+  min-height: 76px;
+  font-family: inherit;
+}
+
+.open-profile-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.open-profile-stats > div {
+  padding: 14px 12px;
+  text-align: center;
+  border-color: var(--open-line);
+  background: rgba(11, 30, 30, 0.62);
+}
+
+.open-profile-stats strong {
+  display: block;
+  font-size: 1.35rem;
+  color: var(--open-green);
+}
+
+.open-profile-stats span {
+  display: block;
+  margin-top: 3px;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--open-muted);
+}
+
+.open-fp-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--open-line);
+  background: rgba(2, 14, 14, 0.55);
+}
+
+.open-fp-box small {
+  display: block;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--open-muted);
+  margin-bottom: 3px;
+}
+
+.open-fp-box code {
+  font-size: 0.85rem;
+  color: var(--open-ink);
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+
+.open-profile-toast {
+  padding: 11px 16px;
+  font-size: 0.88rem;
+  border-radius: 12px;
+}
+
+.open-profile-toast.success {
+  border-color: rgba(99, 211, 162, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+}
+
+.open-profile-toast.error {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(127, 29, 29, 0.25);
+  color: #fecaca;
+}
+
+@media (max-width: 600px) {
+  .open-profile-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .open-profile-hero {
+    gap: 14px;
+  }
+  .open-profile-avatar {
+    width: 62px;
+    height: 62px;
+    font-size: 1.55rem;
+  }
+}
+
 /* AETHER Secure refined interface */
 .secure-auth-page,
 .secure-dashboard,

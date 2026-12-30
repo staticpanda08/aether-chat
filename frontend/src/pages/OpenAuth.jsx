@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { socket } from '../socket';
 import { ArrowLeft, MessageCircle } from 'lucide-react';
 import {
@@ -10,11 +10,12 @@ import {
 
 const OpenAuth = ({ setOpenSessionData }) => {
   const navigate = useNavigate();
+  const location = useLocation();
   const [isRegistering, setIsRegistering] = useState(false);
   const [username, setUsername] = useState('');
   const [nickname, setNickname] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(location.state?.notice || '');
   const [statusMsg, setStatusMsg] = useState('');
   const [isWorking, setIsWorking] = useState(false);
   const passwordRef = useRef('');
@@ -59,6 +60,12 @@ const OpenAuth = ({ setOpenSessionData }) => {
         setOpenSessionData({
           username: data.username,
           nickname: data.nickname,
+          bio: data.bio || '',
+          avatarColor: data.avatarColor || 'emerald',
+          showOnlineStatus: data.showOnlineStatus !== false,
+          sendReadReceipts: data.sendReadReceipts !== false,
+          showTyping: data.showTyping !== false,
+          createdAt: data.createdAt || null,
           mediaToken: data.mediaToken || '',
           e2eePrivateKey,
           e2eePublicKey,
